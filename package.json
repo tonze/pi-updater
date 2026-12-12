@@ -1,7 +1,7 @@
 {
   "name": "pi-updater",
   "version": "0.8.0",
-  "description": "Codex-style auto-updater for pi. Checks pi and extension packages on startup and prompts to install updates.",
+  "description": "Check for and install Pi and extension updates with /update.",
   "type": "module",
   "scripts": {
     "test": "node --unhandled-rejections=strict --test test/*.test.mjs",
@@ -22,7 +22,7 @@
     "extensions": [
       "./index.ts"
     ],
-    "image": "https://github.com/user-attachments/assets/b34ca10f-1baf-4f4c-9f14-414a5b814112"
+    "image": "https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-prompt.png"
   },
   "files": [
     "index.ts",
@@ -30,15 +30,20 @@
     "CHANGELOG.md"
   ],
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*"
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
       "optional": true
     }
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.5.2",
+    "@earendil-works/pi-tui": "^1.5.2",
     "@types/node": "^25.3.2",
     "typescript": "^5.9.3"
   }

@@ -8,7 +8,10 @@ npm test
 npm run typecheck
 ```
 
-The regression tests run the extension with mocked network, cache, and UI boundaries. They check stale contexts, cached-version fallback, and a single automatic notification that never asks for input, even while the agent runs. Manual `/update` checks still open the update prompt. Installer tests check all native update targets, the non-cancellable progress view, refusing to install while the agent runs, restarting only when the installation on disk changed, the arguments the restart passes on, and the warning when extension updates changed nothing; demo tests check every action, cancellation, offline use, and the absence of side effects. No updates are installed and no network requests are made.
+The tests run Pi's selector with simulated updates. They check that loading
+the extension leaves startup to Pi, then exercise `/update`, cancellation,
+the demo, installation, reload and restart. Network calls and installation
+are mocked.
 
 `npm run typecheck` checks against the Pi version in `package-lock.json`. Also verify extension loading and type compatibility against current Pi when changing the extension APIs.
 
@@ -33,9 +36,11 @@ pi -ne -e /Users/toms/dev/pi-updater/index.ts
 /update --test
 ```
 
-Shows fixture Pi and extension updates in the real combined prompt. Select any update action to see 1.5 seconds of simulated progress for the corresponding native command. Skip or Escape dismisses the prompt; Escape also cancels progress.
+Check the heading, version, package names and keyboard hints. Try all three
+choices. Each simulates the corresponding native command for 1.5 seconds.
+Esc or Ctrl+C closes the prompt or cancels demo progress.
 
-The demo makes no network requests, reads or writes no caches, and never installs, reloads or restarts. It works with `PI_OFFLINE=1` and requires an interactive terminal. For a recording without real startup checks:
+The demo makes no network requests and never installs, reloads or restarts. It works with `PI_OFFLINE=1` and requires an interactive terminal. For a recording without real startup checks:
 
 ```bash
 PI_OFFLINE=1 pi -ne -e /Users/toms/dev/pi-updater/index.ts --no-session

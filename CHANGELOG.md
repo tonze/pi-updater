@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Pi already shows its own update notices. To avoid duplicates, pi-updater no longer checks for updates at startup, shows a startup notice or suppresses Pi's notices.
+- Removed `Ignore <version>` and the version cache. If `update-cache.json` exists in Pi's agent directory, pi-updater leaves it in place and no longer reads or writes it.
+- Run `/update` inside Pi to check on demand and choose what to install. Pi updates still restart the current session when possible. Extension-only updates still reload in place. `/update --test` still previews the prompt offline.
+
 ## 0.8.0 - 2026-11-19
 
 - Automatic checks now list available updates in a notification without taking keyboard input. Run `/update` to choose what to install. ([#18](https://github.com/tonze/pi-updater/issues/18))
