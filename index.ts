@@ -2,22 +2,28 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   ExtensionCommandContext,
+  Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
   VERSION,
   BorderedLoader,
   DefaultPackageManager,
+  ExtensionSelectorComponent,
   SettingsManager,
   getAgentDir,
   parseArgs,
 } from "@earendil-works/pi-coding-agent";
+import {
+  Container, Spacer, Text, visibleWidth, colorToOklch, colorToRgb, foregroundAnsi,
+  mixColors, oklchColor, rgbColor, styleText, type Color, type TUI,
+} from "@earendil-works/pi-tui";
+import { compare, valid } from "semver";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { basename, join, dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 const LATEST_VERSION_URL = "https://pi.dev/api/latest-version";
-const CACHE_FILE = join(getAgentDir(), "update-cache.json");
 const UPDATE_COMMANDS = {
   self: { args: ["update", "--self"], display: "pi update --self" },
   extensions: { args: ["update", "--extensions"], display: "pi update --extensions" },
@@ -26,91 +32,119 @@ const UPDATE_COMMANDS = {
 
 type UpdateTarget = keyof typeof UPDATE_COMMANDS;
 
+type ExtensionUpdate = Awaited<ReturnType<DefaultPackageManager["checkForAvailableUpdates"]>>[number];
+
 interface UpdateOffer {
   piLatest?: string;
   extensions: string[];
 }
 
-const ENV_SKIP_VERSION_CHECK = "PI_SKIP_VERSION_CHECK";
-const ENV_OFFLINE = "PI_OFFLINE";
-const ENV_INTERNAL_SKIP = "PI_UPDATER_SUPPRESSED_NATIVE_VERSION_CHECK";
-// One-shot: set on the pi process we restart into after an update, so the
-// user is not immediately notified about updates they just declined.
-const ENV_SUPPRESS_STARTUP_CHECK = "PI_UPDATER_SUPPRESS_STARTUP_CHECK";
-
-interface VersionCache {
-  latestVersion: string;
-  dismissedVersion?: string;
-  checkedAt?: string;
-}
-
-function readCache(): VersionCache | undefined {
-  try {
-    const cache: unknown = JSON.parse(readFileSync(CACHE_FILE, "utf-8"));
-    if (typeof cache !== "object" || cache === null) return undefined;
-    const { latestVersion, dismissedVersion, checkedAt } = cache as Record<string, unknown>;
-    if (typeof latestVersion !== "string") return undefined;
-    if (dismissedVersion !== undefined && typeof dismissedVersion !== "string") return undefined;
-    if (checkedAt !== undefined && typeof checkedAt !== "string") return undefined;
-    return { latestVersion, dismissedVersion, checkedAt };
-  } catch {
-    return undefined;
-  }
-}
-
-function writeCache(cache: VersionCache) {
-  try {
-    mkdirSync(dirname(CACHE_FILE), { recursive: true });
-    writeFileSync(CACHE_FILE, JSON.stringify(cache) + "\n");
-  } catch {}
-}
-
-interface ParsedVersion {
-  major: number;
-  minor: number;
-  patch: number;
-  prerelease?: string;
-}
-
-function parseVersion(version: string): ParsedVersion | undefined {
-  const match = version
-    .trim()
-    .match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/);
-  if (!match) return undefined;
-  return {
-    major: Number.parseInt(match[1], 10),
-    minor: Number.parseInt(match[2], 10),
-    patch: Number.parseInt(match[3], 10),
-    prerelease: match[4],
-  };
-}
-
 function isNewer(candidate: string, current: string): boolean {
-  const left = parseVersion(candidate);
-  const right = parseVersion(current);
-  if (!left || !right) return false;
-  if (left.major !== right.major) return left.major > right.major;
-  if (left.minor !== right.minor) return left.minor > right.minor;
-  if (left.patch !== right.patch) return left.patch > right.patch;
-  if (left.prerelease === right.prerelease) return false;
-  if (!left.prerelease) return true;
-  if (!right.prerelease) return false;
-  return left.prerelease.localeCompare(right.prerelease) > 0;
+  // Match Pi's isNewerPackageVersion, including its non-semver fallback.
+  const left = valid(candidate.trim());
+  const right = valid(current.trim());
+  return left && right ? compare(left, right) > 0 : candidate.trim() !== current.trim();
 }
 
-function isEnvSet(name: string): boolean {
-  return Boolean(process.env[name]);
+function progress(target: UpdateTarget, { piLatest, extensions }: UpdateOffer): string {
+  const parts: string[] = [];
+  if (target !== "extensions") parts.push(`Pi ${VERSION} → ${piLatest}`);
+  if (target !== "self") {
+    parts.push(`${extensions.length} extension${extensions.length === 1 ? "" : "s"}`);
+  }
+  return `Updating ${parts.join(" and ")}...`;
 }
 
-const userSkippedVersionCheck =
-  isEnvSet(ENV_SKIP_VERSION_CHECK) && !isEnvSet(ENV_INTERNAL_SKIP);
-
-function shouldSkipAutoChecks(): boolean {
-  return userSkippedVersionCheck || isEnvSet(ENV_OFFLINE);
+function rgb(ansi: string) {
+  const match = /^\x1b\[38;2;(\d+);(\d+);(\d+)m$/.exec(ansi);
+  return match && rgbColor(+match[1], +match[2], +match[3]);
 }
 
-function isOffline(): boolean {
-  return isEnvSet(ENV_OFFLINE);
+// Preserve the accent hue, but go beyond body text in the direction of
+// stronger contrast. L=0 and L=1 are OKLCH's lightness limits, not swatches.
+function peak({ accent, text }: { accent: Color; text: Color }) {
+  const a = colorToOklch(accent);
+  const body = colorToOklch(text).l;
+  const limit = body > a.l ? 1 : 0;
+  return oklchColor(body + 0.45 * (limit - body), a.c * 0.45, a.h);
+}
+
+// Pi exposes appearance but not the terminal canvas RGB on Theme. Use the
+// white reference luminance for light mode; tinted paper gives less contrast.
+let cachedCrest: { accent: string; color: Color } | undefined;
+function lightCrest(accent: Color) {
+  const key = foregroundAnsi(accent, "truecolor");
+  if (cachedCrest?.accent === key) return cachedCrest.color;
+  const a = colorToOklch(accent);
+  const white = oklchColor(1, 0, a.h);
+  const linear = (v: number) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  let low = 0, high = 1;
+  for (let i = 0; i < 10; i++) {
+    const amount = (low + high) / 2;
+    const { r, g, b } = colorToRgb(mixColors(accent, white, amount, "oklch"));
+    const y = 0.2126 * linear(r / 255) + 0.7152 * linear(g / 255) + 0.0722 * linear(b / 255);
+    if (1.05 / (y + 0.05) >= 3.1) low = amount;
+    else high = amount;
+  }
+  const color = mixColors(accent, white, low, "oklch");
+  cachedCrest = { accent: key, color };
+  return color;
+}
+
+// Sweep across /update for 1.2 seconds, then rest for 2.4 seconds.
+function sweep(theme: Theme, ms: number): { ansi: string; next?: number } {
+  const command = "/update";
+  const accent = theme.getColorMode() === "truecolor" && rgb(theme.getFgAnsi("accent"));
+  const phase = ms % 3600;
+  if (!accent || phase >= 1200) {
+    return { ansi: theme.bold(theme.fg("accent", command)), next: accent ? 3600 - phase : undefined };
+  }
+  const center = -2.5 + 11 * phase / 1200;
+  const highlight = theme.appearance === "light"
+    ? lightCrest(accent)
+    : peak({ accent, text: rgb(theme.getFgAnsi("text")) ?? theme.colors.text });
+  const ansi = [...command].map((letter, i) => {
+    const distance = Math.min(2.5, Math.abs(i - center));
+    const weight = 0.5 * (1 + Math.cos(Math.PI * distance / 2.5));
+    const fg = mixColors(accent, highlight, weight, "oklch");
+    return styleText(letter, { fg }, "truecolor");
+  }).join("");
+  return { ansi: theme.bold(ansi), next: Math.min(50, 1200 - phase) };
+}
+
+function shineWidget(ui: TUI, theme: Theme) {
+  const start = performance.now();
+  const row = new Text("", 1, 0);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // Redrawing other widgets must not postpone our next frame.
+  let dirty = true;
+  function advance() {
+    dirty = true;
+    ui.requestRender();
+  }
+  return {
+    render(width: number) {
+      if (dirty) {
+        const frame = sweep(theme, performance.now() - start);
+        row.setText(theme.fg("warning", "pi-updater:") + " " + frame.ansi
+          + theme.fg("muted", " installs them without leaving the session."));
+        dirty = false;
+        if (frame.next !== undefined) {
+          timer = setTimeout(advance, frame.next);
+          timer.unref();
+        }
+      }
+      return row.render(width);
+    },
+    invalidate() {
+      clearTimeout(timer);
+      dirty = true;
+      row.invalidate();
+    },
+    dispose() {
+      clearTimeout(timer);
+    },
+  };
 }
 
 function piUserAgent(): string {
@@ -156,26 +190,39 @@ function createPackageManager(ctx: ExtensionContext): DefaultPackageManager {
  * the same code path behind pi's startup "Package Updates Available" banner.
  * Network or npm failures and a stale ctx mean no extension offer.
  */
-async function checkForExtensionUpdates(ctx: ExtensionContext): Promise<string[]> {
+async function checkForExtensionUpdates(ctx: ExtensionContext): Promise<ExtensionUpdate[]> {
   try {
-    const updates = await createPackageManager(ctx).checkForAvailableUpdates();
-    return updates.map((update) => update.displayName);
+    return await createPackageManager(ctx).checkForAvailableUpdates();
   } catch {
     return [];
   }
 }
 
-/**
- * What is installed for every configured package: its package.json version
- * and, for a git checkout, its commit. Undefined when that cannot be read.
- */
-async function readPackageRevisions(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-): Promise<string | undefined> {
+async function checkUpdates(ctx: ExtensionContext, skipPi = false) {
+  const [latest, extensions] = await Promise.all([
+    skipPi ? undefined : fetchLatestVersion(),
+    checkForExtensionUpdates(ctx),
+  ]);
+  const piLatest = latest && isNewer(latest, VERSION) ? latest : undefined;
+  return { latest, piLatest, extensions };
+}
+
+function extensionNames(updates: ExtensionUpdate[]): string[] {
+  return [...new Set(updates.map((update) => update.displayName))];
+}
+
+function packageKey(pkg: { scope: string; source: string }): string {
+  return `${pkg.scope}:${pkg.source}`;
+}
+
+// An unreadable package prevents an "unchanged" verdict, but shouldn't hide
+// updates we can verify for other packages after a partial failure.
+async function readPackageRevisions(pi: ExtensionAPI, ctx: ExtensionContext) {
   try {
-    const revisions: string[] = [];
-    for (const { source, scope, installedPath } of createPackageManager(ctx).listConfiguredPackages()) {
+    const revisions = new Map<string, { name: string; version?: string; commit?: string }>();
+    let complete = true;
+    for (const pkg of createPackageManager(ctx).listConfiguredPackages()) {
+      const { installedPath } = pkg;
       if (!installedPath) continue;
       let version: string | undefined;
       try {
@@ -186,44 +233,24 @@ async function readPackageRevisions(
       }
       let commit: string | undefined;
       if (existsSync(join(installedPath, ".git"))) {
-        const git = await pi.exec("git", ["rev-parse", "HEAD"], { cwd: installedPath, timeout: 10_000 });
-        commit = git.stdout.trim();
-        if (git.code !== 0 || git.killed || !commit) throw new Error(`No commit for ${source}`);
+        try {
+          const git = await pi.exec("git", ["rev-parse", "HEAD"], { cwd: installedPath, timeout: 10_000 });
+          if (git.code === 0 && !git.killed) commit = git.stdout.trim();
+        } catch {
+          // A readable manifest can still show a version change.
+        }
+        if (!commit) complete = false;
       }
-      // Two unreadable snapshots would compare equal and hide a real update.
-      if (version === undefined && commit === undefined) throw new Error(`No revision for ${source}`);
-      revisions.push([scope, source, version, commit].join(" "));
+      if (!version && !commit) complete = false;
+      // A lookup can fail during the check but succeed during installation.
+      // Use a local name rather than exposing a raw git URL in the reload prompt.
+      const name = pkg.source.startsWith("npm:") ? pkg.source.slice(4) : basename(installedPath);
+      revisions.set(packageKey(pkg), { name, version, commit });
     }
-    return revisions.join("\n");
+    return { revisions, complete };
   } catch {
     return undefined;
   }
-}
-
-function saveLatestToCache(latest: string) {
-  const prev = readCache();
-  writeCache({
-    latestVersion: latest,
-    dismissedVersion: prev?.dismissedVersion,
-    checkedAt: new Date().toISOString(),
-  });
-}
-
-/** Fetch latest from Pi's update endpoint and refresh cache. */
-async function refreshLatestVersionInCache(): Promise<string | undefined> {
-  const latest = await fetchLatestVersion();
-  if (!latest) return undefined;
-  saveLatestToCache(latest);
-  return latest;
-}
-
-function dismissVersion(version: string) {
-  const cache = readCache();
-  writeCache({
-    latestVersion: cache?.latestVersion ?? version,
-    dismissedVersion: version,
-    checkedAt: cache?.checkedAt,
-  });
 }
 
 /**
@@ -325,65 +352,51 @@ interface InstallFailure {
 type NativeUpdateResult = { ok: true; output: string } | { ok: false; failure: InstallFailure };
 
 function formatInstallFailure(failure: InstallFailure, display: string): string {
-  return `Update failed while running \`${display}\` (exit ${failure.code})${failure.output ? `: ${failure.output}` : ""}`;
+  return `\`${display}\` failed (exit ${failure.code})${failure.output ? `: ${failure.output}` : ""}`;
 }
 
 async function runNativeUpdate(
   pi: ExtensionAPI,
   target: UpdateTarget,
 ): Promise<NativeUpdateResult> {
-  const previousSkip = process.env[ENV_SKIP_VERSION_CHECK];
-  const previousInternalSkip = process.env[ENV_INTERNAL_SKIP];
-  delete process.env[ENV_SKIP_VERSION_CHECK];
-  delete process.env[ENV_INTERNAL_SKIP];
-
-  try {
-    const cmd = currentPiCommand([...UPDATE_COMMANDS[target].args]);
-    const result = await pi.exec(cmd.program, cmd.args, { timeout: 300_000 });
-    const output = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
-    // A timed-out process is killed and can report exit code 0; treat it as failure.
-    if (result.killed || result.code !== 0) {
-      return {
-        ok: false,
-        failure: {
-          code: result.code,
-          output: result.killed ? ["Update timed out after 5 minutes.", output].filter(Boolean).join("\n") : output,
-        },
-      };
-    }
-    return { ok: true, output };
-  } finally {
-    if (previousSkip === undefined) delete process.env[ENV_SKIP_VERSION_CHECK];
-    else process.env[ENV_SKIP_VERSION_CHECK] = previousSkip;
-
-    if (previousInternalSkip === undefined) delete process.env[ENV_INTERNAL_SKIP];
-    else process.env[ENV_INTERNAL_SKIP] = previousInternalSkip;
+  const cmd = currentPiCommand([...UPDATE_COMMANDS[target].args]);
+  const result = await pi.exec(cmd.program, cmd.args, { timeout: 300_000 });
+  const output = [result.stdout, result.stderr].filter(Boolean).join("\n").trim();
+  // A timed-out process is killed and can report exit code 0; treat it as failure.
+  if (result.killed || result.code !== 0) {
+    return {
+      ok: false,
+      failure: {
+        code: result.code,
+        output: result.killed ? ["Update timed out after 5 minutes.", output].filter(Boolean).join("\n") : output,
+      },
+    };
   }
+  return { ok: true, output };
 }
 
 export default function (pi: ExtensionAPI) {
-  // Left behind by the removed scoped model hints. This cleanup can go in a
-  // later release.
-  try {
-    rmSync(join(getAgentDir(), "model-update-cache.json"), { force: true });
-  } catch {}
+  const widgetKey = "pi-updater";
+  let startup: ExtensionContext | undefined;
 
-  // Take over pi's built-in version notice with our update notice,
-  // unless the user disabled version checks themselves.
-  const suppressNativeCheck = !userSkippedVersionCheck;
-  if (suppressNativeCheck) {
-    process.env[ENV_SKIP_VERSION_CHECK] = "1";
-    process.env[ENV_INTERNAL_SKIP] = "1";
+  function dismissHint() {
+    const ctx = startup;
+    startup = undefined;
+    ctx?.ui.setWidget(widgetKey, undefined);
   }
 
-  // Once /update has run, its result replaces the automatic offer for good.
-  let manualCheckStarted = false;
-  let liveCheckStarted = false;
-
-  // Consume the one-shot suppression from a post-update restart. Deleting it
-  // keeps it from propagating into any further restarts from this session.
-  const suppressStartupCheck = isEnvSet(ENV_SUPPRESS_STARTUP_CHECK);
-  delete process.env[ENV_SUPPRESS_STARTUP_CHECK];
+  pi.on("session_start", (event, ctx) => {
+    if (event.reason !== "startup" || !ctx.hasUI || ctx.mode !== "tui" || process.env.PI_OFFLINE) return;
+    // Pi suffixes duplicate extension commands with :1, :2, etc.
+    if (!pi.getCommands().some((cmd) => cmd.source === "extension" && cmd.name === "update")) return;
+    startup = ctx;
+    void checkUpdates(ctx, !!process.env.PI_SKIP_VERSION_CHECK).then(({ piLatest, extensions }) => {
+      if (startup !== ctx || (!piLatest && !extensions.length)) return;
+      ctx.ui.setWidget(widgetKey, shineWidget, { placement: "aboveEditor" });
+    });
+  });
+  pi.on("input", dismissHint);
+  pi.on("session_shutdown", dismissHint);
 
   function canAutoRestart(ctx: ExtensionContext): boolean {
     return ctx.hasUI && !!process.stdin.isTTY && !!process.stdout.isTTY;
@@ -411,26 +424,25 @@ export default function (pi: ExtensionAPI) {
       return false;
     }
     const cmd = currentPiCommand(args);
-    const env = { ...process.env };
-    if (suppressNativeCheck) {
-      delete env[ENV_SKIP_VERSION_CHECK];
-      delete env[ENV_INTERNAL_SKIP];
-    }
-    // The user just acted on an update prompt; skip the startup notice.
-    env[ENV_SUPPRESS_STARTUP_CHECK] = "1";
-
     return ctx.ui.custom<boolean>((tui, _theme, _kb, done) => {
       tui.stop();
       const result = spawnSync(cmd.program, cmd.args, {
         // Original CLI paths are relative to the launch folder, not the resumed session.
         cwd,
-        env,
         stdio: "inherit",
         windowsHide: false,
       });
-      tui.start();
-      tui.requestRender(true);
-      done(!result.error && (result.status === null || result.status === 0));
+      // After a successful handoff the parent only has to shut down.
+      const ok = !result.error && (result.status === null || result.status === 0);
+      if (ok) {
+        // Fullscreen Pi renders its components once more as a transcript on
+        // shutdown. Drop the stopped parent's view, not the child's output.
+        tui.clear();
+      } else {
+        tui.start();
+        tui.requestRender(true);
+      }
+      done(ok);
       return { render: () => [], invalidate: () => {} };
     });
   }
@@ -439,59 +451,63 @@ export default function (pi: ExtensionAPI) {
     ctx: ExtensionCommandContext,
     target: UpdateTarget,
     offer: UpdateOffer,
+    updates: ExtensionUpdate[],
   ) {
     // Installing mid-run would restart or reload under the running agent.
     if (!ctx.isIdle()) {
-      ctx.ui.notify("Pi is busy. Run /update again when the agent has finished.", "warning");
+      ctx.ui.notify("Pi is busy. Run /update when it finishes.", "warning");
       return;
     }
 
     const command = UPDATE_COMMANDS[target];
-    // Not cancellable: closing the loader would leave `pi update` running unseen.
-    const result = await ctx.ui.custom<{ output: string; unchanged: boolean } | null>((tui, theme, _kb, done) => {
-      const loader = new BorderedLoader(tui, theme, `Running ${command.display}...`, {
+    // Pi can update packages before a self-update fails. Take both snapshots
+    // under the non-cancellable loader, before the user can start another run.
+    const install = async () => {
+      const before = target !== "self" ? await readPackageRevisions(pi, ctx) : undefined;
+      const update = await runNativeUpdate(pi, target);
+      const compare = target === "extensions" || (target === "all" && !update.ok);
+      const after = before && compare ? await readPackageRevisions(pi, ctx) : undefined;
+      return { update, before, after };
+    };
+    const result = await ctx.ui.custom<Awaited<ReturnType<typeof install>> | null>((tui, theme, _kb, done) => {
+      const loader = new BorderedLoader(tui, theme, progress(target, offer), {
         cancellable: false,
       });
-
-      // `pi update` exits 0 even when stale npm metadata kept every package at
-      // its old version, so compare what is installed before and after. This
-      // runs under the loader, which keeps the user from starting a run.
-      const install = async () => {
-        const before = target === "extensions" ? await readPackageRevisions(pi, ctx) : undefined;
-        const update = await runNativeUpdate(pi, target);
-        const unchanged =
-          update.ok && before !== undefined && before === (await readPackageRevisions(pi, ctx));
-        return { update, unchanged };
-      };
-
-      install()
-        .then(({ update, unchanged }) => {
-          if (update.ok) {
-            done({ output: update.output, unchanged });
-          } else {
-            ctx.ui.notify(formatInstallFailure(update.failure, command.display), "error");
-            done(null);
-          }
-        })
-        .catch((error) => {
-          ctx.ui.notify(
-            `Update failed: ${error instanceof Error ? error.message : String(error)}`,
-            "error",
-          );
-          done(null);
-        });
-
+      install().then(done).catch((error) => {
+        ctx.ui.notify(`Update failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+        done(null);
+      });
       return loader;
     });
 
     if (!result) return;
+    const { update, before, after } = result;
+    if (!update.ok) {
+      ctx.ui.notify(formatInstallFailure(update.failure, command.display), "error");
+      if (before && after) {
+        const names = new Map(updates.map(pkg => [packageKey(pkg), pkg.displayName]));
+        const changed = new Set<string>();
+        for (const [key, from] of before.revisions) {
+          const to = after.revisions.get(key);
+          if ((from.version && to?.version && from.version !== to.version)
+            || (from.commit && to?.commit && from.commit !== to.commit)) {
+            changed.add(names.get(key) ?? from.name);
+          }
+        }
+        // Let the user read the failure before a reload clears the screen.
+        if (changed.size && await ctx.ui.confirm("Reload updated extensions?", [...changed].join(", "))) {
+          await ctx.reload();
+        }
+      }
+      return;
+    }
 
     if (target === "extensions") {
       // Reloading after an update that installed nothing would only bring the
       // same prompt back.
-      if (result.unchanged) {
+      if (before?.complete && after?.complete && isDeepStrictEqual(before.revisions, after.revisions)) {
         ctx.ui.notify(
-          [`Extensions were not updated: ${offer.extensions.join(", ")}`, result.output]
+          [`Extensions were not updated: ${offer.extensions.join(", ")}`, update.output]
             .filter(Boolean)
             .join("\n\n"),
           "warning",
@@ -503,7 +519,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const latest = offer.piLatest ?? "latest";
+    const latest = offer.piLatest;
     const restartTip = ctx.sessionManager.getSessionFile()
       ? "Tip: run `pi -c` to continue this session."
       : "Tip: run `pi --no-session` to continue without a saved session.";
@@ -515,14 +531,12 @@ export default function (pi: ExtensionAPI) {
     const args = updatedInPlace ? restartArguments(ctx) : undefined;
     if (!args) {
       ctx.ui.notify(
-        `Updated to ${latest}! Please restart pi.\n${restartTip}`,
+        `Updated Pi to ${latest}. Restart Pi manually.\n${restartTip}`,
         "info",
       );
       return;
     }
 
-    // No confirmation: choosing the update option was the consent, and the
-    // restart relaunches straight into the current session.
     const ok = await restartPi(ctx, args);
     if (ok) {
       ctx.shutdown();
@@ -530,7 +544,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     ctx.ui.notify(
-      `Updated to ${latest}! Auto-restart failed. Please restart pi manually.\n${restartTip}`,
+      `Updated Pi to ${latest}. Auto-restart failed. Restart Pi manually.\n${restartTip}`,
       "error",
     );
   }
@@ -541,104 +555,65 @@ export default function (pi: ExtensionAPI) {
     install: (target: UpdateTarget) => Promise<void>,
   ) {
     const { piLatest, extensions } = offer;
-    const extList = extensions.join(", ");
+    if (!piLatest) return install("extensions");
+    if (!extensions.length) return install("self");
 
-    if (piLatest && extensions.length > 0) {
-      const updateAll = "Update all";
-      const updatePi = "Update pi only";
-      const updateExtensions = "Update extensions only";
-      // No "Ignore pi X" here: dismissing a version while also deciding about
-      // extensions is ambiguous. Version dismissal lives in the pi-only prompt.
-      const choice = await ctx.ui.select(
-        `Update pi ${VERSION} → ${piLatest} · extensions: ${extList}`,
-        [updateAll, updatePi, updateExtensions, "Skip"],
+    const actions = new Map<string, UpdateTarget>([
+      ["Update all", "all"],
+      ["Pi only", "self"],
+      ["Extensions only", "extensions"],
+    ]);
+    const target = await ctx.ui.custom<UpdateTarget | undefined>((_tui, theme, _kb, done) => {
+      const rows: [string, string][] = [["Pi", `${VERSION} → ${piLatest}`]];
+      extensions.forEach((name, i) => rows.push([i === 0 ? "Extensions" : "", name]));
+
+      const selector = new ExtensionSelectorComponent(
+        "Updates",
+        [...actions.keys()],
+        (choice) => done(actions.get(choice)),
+        () => done(undefined),
+        { onToggleToolsExpanded: () => ctx.ui.setToolsExpanded(!ctx.ui.getToolsExpanded()) },
       );
-
-      if (!choice || choice === "Skip") return;
-      if (choice === updateAll) return install("all");
-      if (choice === updatePi) return install("self");
-      if (choice === updateExtensions) return install("extensions");
-      return;
-    }
-
-    if (piLatest) {
-      const updateAction = "Update now";
-      const ignorePiVersion = `Ignore ${piLatest}`;
-      const choice = await ctx.ui.select(`Update ${VERSION} → ${piLatest}`, [
-        updateAction,
-        "Skip",
-        ignorePiVersion,
-      ]);
-
-      if (!choice || choice === "Skip") return;
-      if (choice === ignorePiVersion) {
-        dismissVersion(piLatest);
-        return;
-      }
-      if (choice !== updateAction) return;
-      await install("self");
-      return;
-    }
-
-    if (extensions.length > 0) {
-      const updateAction = "Update now";
-      const choice = await ctx.ui.select(`Extension updates available: ${extList}`, [
-        updateAction,
-        "Skip",
-      ]);
-      if (choice === updateAction) await install("extensions");
-    }
-  }
-
-  function runAutoChecks(ctx: ExtensionContext) {
-    if (!ctx.hasUI) return;
-    if (shouldSkipAutoChecks()) return;
-    if (liveCheckStarted) return;
-    liveCheckStarted = true;
-
-    // Check once per process and report both results without taking input.
-    void Promise.all([
-      refreshLatestVersionInCache().catch(() => undefined),
-      checkForExtensionUpdates(ctx).catch(() => [] as string[]),
-    ])
-      .then(([latest, extensions]) => {
-        if (manualCheckStarted || !ctx.hasUI) return;
-        const cache = readCache();
-        const version = latest ?? cache?.latestVersion;
-        const updates: string[] = [];
-        if (version && isNewer(version, VERSION) && cache?.dismissedVersion !== version) {
-          updates.push(`pi ${VERSION} → ${version}`);
+      // Pi's description option is a fixed string. Insert a responsive Text
+      // before its choices instead, keeping the native selection across resizes.
+      const column = "Extensions".length + 3;
+      const details = new class extends Text {
+        render(width: number) {
+          const stacked = rows.some(([, value]) => column + visibleWidth(value) > width - 2);
+          this.setText(rows.map(([label, value]) => {
+            const prefix = stacked ? label && `${label}\n` : label.padEnd(column);
+            return theme.fg("muted", prefix) + theme.fg("text", value);
+          }).join("\n"));
+          return super.render(width);
         }
-        if (extensions.length) updates.push(`extensions: ${extensions.join(", ")}`);
-        if (updates.length) ctx.ui.notify(`Updates available: ${updates.join(" · ")}. Run /update to install.`, "info");
-      })
-      .catch(() => {});
+      }("", 1, 0);
+      const list = selector.children.findIndex((child) => child instanceof Container);
+      selector.children.splice(list, 0, details, new Spacer(1));
+      return selector;
+    }, { blocked: { kind: "question", message: "Updates" } });
+    if (target) await install(target);
   }
-
-  pi.on("session_start", async (event, ctx) => {
-    if (event.reason === "reload" || event.reason === "fork") return;
-    // One-shot suppression applies only to the startup right after a
-    // post-update restart, never to later new/resume session starts.
-    if (suppressStartupCheck && event.reason === "startup") return;
-    runAutoChecks(ctx);
-  });
 
   pi.registerCommand("update", {
-    description: "Check for pi updates and install with pi's native updater",
+    description: "Install updates in this session. Choose when both Pi and extensions need updating.",
     handler: async (rawArgs, ctx) => {
+      dismissHint();
+      const args = rawArgs.trim();
+      if (args && args !== "--test") {
+        ctx.ui.notify("Usage: /update or /update --test", "warning");
+        return;
+      }
+      if (!ctx.hasUI || ctx.mode !== "tui") {
+        ctx.ui.notify("/update requires an interactive terminal.", "warning");
+        return;
+      }
       // The demo uses the real presentation with fixture data and an inert installer.
-      if (rawArgs?.trim() === "--test") {
-        if (!ctx.hasUI || ctx.mode !== "tui") {
-          ctx.ui.notify("The update demo requires an interactive terminal.", "warning");
-          return;
-        }
+      if (args === "--test") {
         ctx.ui.notify("Demo only. Nothing will be changed.", "info");
-        await showUpdatePrompt(ctx, {
-          piLatest: "99.0.0",
-          extensions: ["example-tools", "example-prompts"],
-        }, async (target) => {
+        const demo = { piLatest: "99.0.0", extensions: ["example-tools", "example-prompts"] };
+        await showUpdatePrompt(ctx, demo, async (target) => {
           const completed = await ctx.ui.custom<boolean>((tui, theme, _kb, done) => {
-            const loader = new BorderedLoader(tui, theme, `Demo: ${UPDATE_COMMANDS[target].display}...`);
+            const loader = new BorderedLoader(tui, theme, `Demo: ${progress(target, demo)}`);
             const timer = setTimeout(() => done(true), 1500);
             loader.onAbort = () => {
               clearTimeout(timer);
@@ -652,53 +627,33 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      if (isOffline()) {
-        ctx.ui.notify(
-          "PI_OFFLINE is set. Disable it to check for updates.",
-          "warning",
-        );
+      if (process.env.PI_OFFLINE) {
+        ctx.ui.notify("Disable PI_OFFLINE to check for updates.", "warning");
         return;
       }
 
-      // Avoid a duplicate notice if the automatic check is still running.
-      manualCheckStarted = true;
-
-      const result = await ctx.ui.custom<{
-        latest: string | undefined;
-        extensions: string[];
-      } | null>((tui, theme, _kb, done) => {
-        const loader = new BorderedLoader(
-          tui,
-          theme,
-          "Checking for updates...",
-        );
+      const result = await ctx.ui.custom<Awaited<ReturnType<typeof checkUpdates>> | null>((tui, theme, _kb, done) => {
+        const loader = new BorderedLoader(tui, theme, "Checking for updates...");
         loader.onAbort = () => done(null);
-        Promise.all([
-          fetchLatestVersion().catch(() => undefined),
-          checkForExtensionUpdates(ctx).catch(() => [] as string[]),
-        ])
-          .then(([latest, extensions]) => done({ latest, extensions }))
-          .catch(() => done(null));
+        checkUpdates(ctx).then(done).catch(() => done(null));
         return loader;
       });
 
-      if (!result || (!result.latest && result.extensions.length === 0)) {
-        ctx.ui.notify("Could not reach Pi update service.", "error");
+      if (!result) return;
+
+      const { latest, piLatest, extensions } = result;
+      if (!latest && !extensions.length) {
+        ctx.ui.notify("Could not check for Pi updates.", "error");
         return;
       }
-
-      const { latest, extensions } = result;
-      if (latest) saveLatestToCache(latest);
-
-      const piLatest = latest && isNewer(latest, VERSION) ? latest : undefined;
 
       if (!piLatest && extensions.length === 0) {
-        ctx.ui.notify(`pi ${VERSION} · extensions up to date`, "info");
+        ctx.ui.notify("Pi and extensions are up to date.", "info");
         return;
       }
 
-      const offer = { piLatest, extensions };
-      await showUpdatePrompt(ctx, offer, (target) => doInstall(ctx, target, offer));
+      const offer = { piLatest, extensions: extensionNames(extensions) };
+      await showUpdatePrompt(ctx, offer, (target) => doInstall(ctx, target, offer, extensions));
     },
   });
 }

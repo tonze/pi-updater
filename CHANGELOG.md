@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0 - 2026-12-13
+
+- Pi's startup banners stay visible. When pi-updater finds updates in the background, it adds one line above the editor: “pi-updater: /update installs them without leaving the session.” In truecolor terminals with an RGB accent, a highlight moves across `/update`. The line disappears on your first prompt or when you run `/update`.
+- Run `/update` instead of quitting your session to run `pi update` in the shell. If only Pi or only extensions need updating, installation starts immediately. If both do, choose what to install. Pi restarts in the same session when possible. Extension-only updates reload in place.
+- Progress shows the Pi version change, the extension count or both. `/update --test` simulates the choices and progress offline.
+- Prerelease versions now sort the same way as Pi's. For example, `beta.10` comes after `beta.9`.
+- Removed `Ignore <version>` and the version cache. If `update-cache.json` exists in Pi's agent directory, pi-updater leaves it in place and no longer reads or writes it.
+- The update prompt now switches between columns and stacked details when you resize the terminal. It keeps your selection.
+- `/update` and `/update --test` require an interactive terminal. In RPC mode they return a warning. Other arguments show usage without checking or installing.
+- If installation fails after updating some extensions, pi-updater lists the extensions that changed on disk and offers to reload them. Failure notices show command output before error output.
+- When you quit a restarted Pi session, pi-updater no longer starts the old terminal UI again.
+
 ## 0.8.0 - 2026-11-19
 
 - Automatic checks now list available updates in a notification without taking keyboard input. Run `/update` to choose what to install. ([#18](https://github.com/tonze/pi-updater/issues/18))

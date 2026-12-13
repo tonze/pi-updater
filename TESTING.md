@@ -8,7 +8,8 @@ npm test
 npm run typecheck
 ```
 
-The regression tests run the extension with mocked network, cache, and UI boundaries. They check stale contexts, cached-version fallback, and a single automatic notification that never asks for input, even while the agent runs. Manual `/update` checks still open the update prompt. Installer tests check all native update targets, the non-cancellable progress view, refusing to install while the agent runs, restarting only when the installation on disk changed, the arguments the restart passes on, and the warning when extension updates changed nothing; demo tests check every action, cancellation, offline use, and the absence of side effects. No updates are installed and no network requests are made.
+The tests cover the startup line, direct installs, Pi's selector, cancellation,
+the demo, reload and restart. Network calls and installation are mocked.
 
 `npm run typecheck` checks against the Pi version in `package-lock.json`. Also verify extension loading and type compatibility against current Pi when changing the extension APIs.
 
@@ -27,21 +28,42 @@ Or load it directly without touching installed packages:
 pi -ne -e /Users/toms/dev/pi-updater/index.ts
 ```
 
-## Test the full UI flow
+## Check startup and installation
 
-```
-/update --test
-```
+Use a disposable home, agent directory, npm prefix and cache for real installs.
+Put the temporary prefix first on PATH and check `npm prefix -g` before updating
+Pi. Load the checkout with `-e /path/to/pi-updater/index.ts`.
 
-Shows fixture Pi and extension updates in the real combined prompt. Select any update action to see 1.5 seconds of simulated progress for the corresponding native command. Skip or Escape dismisses the prompt; Escape also cancels progress.
+- Start with only Pi outdated, only extensions outdated, then both. Leave
+  Pi’s banners visible. In each case, check for one line above the editor:
+  “pi-updater: /update installs them without leaving the session.”
+- Check the highlight on `/update` in the dark and light themes with truecolor.
+  With 256 colors the command should be bold without animation. Send a prompt
+  or run `/update` and check that the line disappears. Reloading should not
+  bring it back.
+- With just one kind of update, `/update` starts installing immediately.
+  Verify that Pi restarts into the same saved session or that extensions
+  reload in the same process. With both, check **Update all**, **Pi only**
+  and **Extensions only**. Esc and Ctrl+C cancel the check or close the
+  chooser, not an installation.
+- With nothing outdated, expect “Pi and extensions are up to date.”
+  `PI_SKIP_VERSION_CHECK=1` skips only Pi’s startup version check.
+  `PI_OFFLINE=1` disables startup and manual checks.
+- Try `/update --test extra`. It should show usage without installing.
+  In RPC mode, both `/update` and `/update --test` should warn that they
+  require an interactive terminal.
 
-The demo makes no network requests, reads or writes no caches, and never installs, reloads or restarts. It works with `PI_OFFLINE=1` and requires an interactive terminal. For a recording without real startup checks:
+## Try the chooser without installing
+
+Run `/update --test` in an interactive Pi terminal. It simulates both kinds
+of updates. Try all three choices and check the version change and extension
+count in the progress message. Esc or Ctrl+C closes the chooser or cancels
+the 1.5-second simulation. The demo never checks the network, installs,
+reloads or restarts. To skip real startup checks too:
 
 ```bash
 PI_OFFLINE=1 pi -ne -e /Users/toms/dev/pi-updater/index.ts --no-session
 ```
-
-Then run `/update --test`.
 
 ## Screen recording
 

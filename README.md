@@ -1,18 +1,22 @@
 # pi-updater
 
-pi-updater checks for [pi](https://pi.dev) and extension updates and lets you
-install them from your current session.
+Run `/update` in [Pi](https://pi.dev) to install Pi and extension updates
+without leaving your session.
 
-- npm: https://www.npmjs.com/package/pi-updater
-- repo: https://github.com/tonze/pi-updater
+<img width="900" alt="Pi shows both update banners. Running /update and choosing Update all installs updates for Pi, pi-subagents and @aliou/pi-processes." src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-demo.gif" />
 
-<img width="800" alt="Combined Pi and extension update prompt with Update all selected" src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-prompt.png" />
+[npm](https://www.npmjs.com/package/pi-updater) · [GitHub](https://github.com/tonze/pi-updater)
 
-*Simulated updates.*
+## At startup
 
-Pi already detects updates. This extension adds the prompt, installation,
-and return to your session. Installation uses Pi's native `pi update` command;
-pi-updater does not manage packages itself.
+Pi’s banners tell you what’s available. pi-updater checks in the background
+and adds one line above the editor when it finds updates:
+
+> pi-updater: /update installs them without leaving the session.
+
+In truecolor terminals with an RGB accent, a highlight moves across
+`/update`. Otherwise the command appears in bold. The line disappears when
+you send your first prompt or run `/update`. It doesn’t appear on reload.
 
 ## Installation
 
@@ -20,90 +24,69 @@ pi-updater does not manage packages itself.
 pi install npm:pi-updater
 ```
 
-Requires pi 1.0.0 or later. For older versions, pin `pi-updater@0.5.1`.
+Requires Pi 1.0.0 or later. For older versions of Pi, pin pi-updater to 0.5.1:
+
+```bash
+pi install npm:pi-updater@0.5.1
+```
 
 ## Usage
 
-Pi checks in the background when a session starts. If updates are available,
-a notification lists them without taking input. Run `/update` to check manually
-and choose what to install.
+Run `/update` in an interactive Pi terminal. It checks again, then installs
+with Pi’s own `pi update` command. Pinned and local packages aren’t offered.
 
-If only pi is outdated:
+**If only Pi or only extensions need updating, installation starts immediately.**
+Pi restarts in the same session when possible. Extension-only updates reload
+in place. If nothing needs updating, Pi shows “Pi and extensions are up to date.”
 
-- **Update now** — run `pi update --self`, then restart pi on the current session
-- **Skip** — close the prompt
-- **Ignore \<version\>** — silence automatic notices for this pi version
+When both have updates, use the arrow keys to choose and Enter to install:
 
-If both pi and extensions are outdated, a combined prompt appears:
+<img width="900" alt="The chooser lists Pi 1.9.1 to 1.10.0, pi-subagents and @aliou/pi-processes above Update all, Pi only and Extensions only." src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-prompt.png" />
 
-- **Update all** — run `pi update --all`, then restart
-- **Update pi only** — run `pi update --self`, then restart
-- **Update extensions only** — run `pi update --extensions`, then reload
-- **Skip** — close the prompt
+*Update all is selected by default when both Pi and extensions have updates.*
 
-If only extensions are outdated, you're offered `pi update --extensions`.
-Extension-only updates reload in place.
+| Choice | Command | After installation |
+| --- | --- | --- |
+| **Update all** (default) | `pi update --all` | Restart Pi in the current session |
+| **Pi only** | `pi update --self` | Restart Pi in the current session |
+| **Extensions only** | `pi update --extensions` | Reload extensions in place |
 
-"Ignore" is only offered in the Pi-only prompt and suppresses automatic
-notifications for that version. Manual `/update` checks still offer it.
+Press Esc or Ctrl+C to cancel the check or close the prompt. Once installation
+starts, you can't cancel it.
 
-Skipping an extension update does not suppress future notifications. Pinned (`@version` / `#ref`) and local packages are excluded,
-matching pi's own update check.
+If installation fails partway through, pi-updater compares installed versions
+and Git commits. It lists the extensions that changed and asks whether to
+reload them.
 
-In non-interactive modes, or if the restart fails, pi-updater falls back to
-a message telling you how to restart yourself. Ephemeral `--no-session` runs
-stay ephemeral across the restart.
+`PI_OFFLINE=1` disables startup and manual checks. `PI_SKIP_VERSION_CHECK`
+skips only the Pi version check at startup. `/update` still checks both.
 
-If pi was updated next to the running version instead of in place, as the
-pi.dev installer and custom update commands do, pi-updater asks you to restart
-pi yourself.
+### Restarts
 
-The restart keeps the flags you started pi with. It leaves out the first
-prompt and attached files and the flags that select a session. When pi
-continues a saved session that already has messages, the restart also leaves
-out `--provider`, `--model` and `--thinking`, because pi restores these from
-the session. Once the session is saved to disk, it also leaves out `--name`,
-so a name set with `/name` is kept. If pi was started with `--api-key`, or if
-pi-updater cannot rebuild the arguments safely, it asks you to restart pi
-yourself.
+If Pi was updated next to the running version instead of in place, as the
+pi.dev installer and some custom update commands do, pi-updater asks you
+to restart Pi yourself. A `--no-session` run stays ephemeral across a restart.
 
-### How version checks work
+The restart keeps your launch flags except for the initial prompt, attached
+files and session selectors. When a saved session has messages, Pi restores
+the provider, model and thinking level from the session, so the restart omits
+`--provider`, `--model` and `--thinking`. Once the session is saved to disk,
+it also omits `--name` to preserve a name set with `/name`.
 
-The Pi version check uses Pi's update service. Extension checks use Pi's
-package manager. The notification waits for both checks without blocking startup.
-If the automatic version check fails, it can use a cached result.
-
-After an update restarts Pi, the startup check is skipped once. `/update`
-requests fresh results. Cache and dismissed-version state live in Pi's agent
-directory and respect `PI_CODING_AGENT_DIR`.
+If you started Pi with `--api-key` or pi-updater can't rebuild the arguments
+safely, it asks you to restart Pi yourself.
 
 ### Demo
 
-Run `/update --test` in an interactive terminal to preview a combined Pi and
-extension update prompt. All updates shown are fixtures;
-choosing an update action only simulates progress. The command makes no network
-requests or cache changes and never installs, reloads, or restarts Pi. It also
-works offline.
-
-### Disabling checks
-
-pi's standard environment variables are respected:
-
-```bash
-export PI_SKIP_VERSION_CHECK=1   # disable automatic checks
-export PI_OFFLINE=1              # offline mode, also disables checks
-```
-
-While pi-updater is active it suppresses pi's built-in update notice so you
-don't get notified twice for the same release. pi's "Package Updates
-Available" banner cannot be suppressed the same way, so it may still appear
-alongside pi-updater's notification.
+Run `/update --test` to try the same prompt with simulated updates, even
+offline. Choosing an action only shows progress. The demo never contacts the
+update service, installs packages, reloads extensions or restarts Pi.
 
 ## Limitations
 
-RPC clients can receive the automatic notice, but RPC mode does not support
-`/update`’s progress view. Run `/update` in an interactive Pi terminal to
-install updates or ignore a Pi version.
+`/update` and `/update --test` require an interactive Pi terminal. In RPC
+mode they return a warning. Other arguments show usage without checking
+for updates or installing anything.
 
 Pi's native updater determines which installations can update automatically.
 Standalone binary installs receive download instructions. Windows self-update
