@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 - 2026-12-13
 
 - Pi's startup banners stay visible. When pi-updater finds updates in the background, it adds one line above the editor: “pi-updater: /update installs them without leaving the session.” In truecolor terminals with an RGB accent, a highlight moves across `/update`. The line disappears on your first prompt or when you run `/update`.
 - Run `/update` instead of quitting your session to run `pi update` in the shell. If only Pi or only extensions need updating, installation starts immediately. If both do, choose what to install. Pi restarts in the same session when possible. Extension-only updates reload in place.
