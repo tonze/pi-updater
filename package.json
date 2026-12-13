@@ -1,7 +1,7 @@
 {
   "name": "pi-updater",
   "version": "0.8.0",
-  "description": "Check for and install Pi and extension updates with /update.",
+  "description": "Install Pi and extension updates with /update without leaving your session.",
   "type": "module",
   "scripts": {
     "test": "node --unhandled-rejections=strict --test test/*.test.mjs",

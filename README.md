@@ -3,20 +3,20 @@
 Run `/update` in [Pi](https://pi.dev) to install Pi and extension updates
 without leaving your session.
 
-- npm: https://www.npmjs.com/package/pi-updater
-- repo: https://github.com/tonze/pi-updater
+<img width="900" alt="Pi shows both update banners. The /update command opens the chooser, then Update all starts installing Pi and two extensions." src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-demo.gif" />
 
-<img width="800" alt="Combined Pi and extension update prompt with Update all selected" src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-prompt.png" />
+[npm](https://www.npmjs.com/package/pi-updater) · [GitHub](https://github.com/tonze/pi-updater)
 
-*Simulated updates.*
+## At startup
 
-Pi's startup banners tell you what's available. pi-updater checks in the
-background and adds one line above the editor when it finds updates:
+Pi’s banners tell you what’s available. pi-updater checks in the background
+and adds one line above the editor when it finds updates:
 
-> pi-updater: run /update to install the Pi and extension updates without leaving this session.
+> pi-updater: /update installs them without leaving the session.
 
-The line names only the kind of update available. It disappears when you
-send your first prompt or run `/update`.
+In truecolor terminals with an RGB accent, a highlight moves across
+`/update`. Otherwise the command appears in bold. The line disappears when
+you send your first prompt or run `/update`. It doesn’t appear on reload.
 
 ## Installation
 
@@ -33,13 +33,17 @@ pi install npm:pi-updater@0.5.1
 ## Usage
 
 Run `/update` in an interactive Pi terminal. It checks again, then installs
-with Pi's own `pi update` command. Pinned and local packages are excluded.
+with Pi’s own `pi update` command. Pinned and local packages aren’t offered.
 
-**If only Pi or only extensions have updates, installation starts immediately.**
+**If only Pi or only extensions need updating, installation starts immediately.**
 Pi restarts in the same session when possible. Extension-only updates reload
-in place.
+in place. If nothing needs updating, Pi shows “Pi and extensions are up to date.”
 
 When both have updates, use the arrow keys to choose and Enter to install:
+
+<img width="900" alt="The chooser lists Pi 1.9.1 to 1.10.0 and two extensions above Update all, Pi only and Extensions only." src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-prompt.png" />
+
+*Update all is selected by default when both Pi and extensions have updates.*
 
 | Choice | Command | After installation |
 | --- | --- | --- |
@@ -50,8 +54,9 @@ When both have updates, use the arrow keys to choose and Enter to install:
 Press Esc or Ctrl+C to cancel the check or close the prompt. Once installation
 starts, you can't cancel it.
 
-If **Update all** fails after updating extensions, pi-updater shows which
-extensions changed on disk and asks whether to reload them.
+If installation fails partway through, pi-updater compares installed versions
+and Git commits. It lists the extensions that changed and asks whether to
+reload them.
 
 `PI_OFFLINE=1` disables startup and manual checks. `PI_SKIP_VERSION_CHECK`
 skips only the Pi version check at startup. `/update` still checks both.
@@ -79,8 +84,9 @@ update service, installs packages, reloads extensions or restarts Pi.
 
 ## Limitations
 
-RPC mode doesn't support the interactive progress view. Use `/update` in
-a Pi terminal.
+`/update` and `/update --test` require an interactive Pi terminal. In RPC
+mode they return a warning. Other arguments show usage without checking
+for updates or installing anything.
 
 Pi's native updater determines which installations can update automatically.
 Standalone binary installs receive download instructions. Windows self-update

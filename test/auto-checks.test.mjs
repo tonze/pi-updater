@@ -8,7 +8,8 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import * as semver from "semver";
 import { ExtensionSelectorComponent, initTheme, parseArgs } from "@earendil-works/pi-coding-agent";
-import { Container, getKeybindings, Spacer, Text, visibleWidth } from "@earendil-works/pi-tui";
+import * as tuiModule from "@earendil-works/pi-tui";
+import { getKeybindings, visibleWidth } from "@earendil-works/pi-tui";
 
 initTheme("dark");
 
@@ -26,7 +27,7 @@ function deferred() {
 }
 
 function setup({ env = {}, current = "0.87.0", invocation = "update", hasUI = true, width = 80, cancelKey = "\x1b",
-  choice, abortLoader = false, mode = "tui", installResult, onSelector,
+  appearance, choice, abortLoader = false, mode = "tui", installResult, onSelector,
   partialInstall = false, confirmReload = false, restartError,
   projectTrusted = true, idle = true, installedVersion, restartStatus,
   changedPackage = "npm", unreadableRevision, entryMissing = false, cwdError,
@@ -56,9 +57,22 @@ function setup({ env = {}, current = "0.87.0", invocation = "update", hasUI = tr
     start() { effects.push("tui start"); },
     requestRender() { effects.push("render"); },
   };
+  let now = 0;
+  let widget;
   const ui = {
-    theme: { fg: (color, text) => { styles.push([color, text]); return text; } },
-    setWidget: (key, lines, opts) => widgets.push({ key, lines: lines && Array.from(lines), placement: opts?.placement }),
+    theme: {
+      appearance,
+      getColorMode: () => appearance ? "truecolor" : "256color",
+      getFgAnsi: token => token === "accent" ? "\x1b[38;2;122;95;186m" : "\x1b[38;2;240;240;240m",
+      fg: (color, text) => { styles.push([color, text]); return text; },
+      bold: text => { styles.push(["bold", text]); return text; },
+    },
+    setWidget: (key, factory, opts) => {
+      widget?.dispose();
+      widget = factory?.(tui, ui.theme);
+      const lines = widget?.render(width).map(l => util.stripVTControlCharacters(l).trim());
+      widgets.push({ key, lines, placement: opts?.placement });
+    },
     notify: (message, type) => notices.push({ message, type }),
     confirm: async (title, message) => {
       confirmations.push({ title, message });
@@ -100,7 +114,7 @@ function setup({ env = {}, current = "0.87.0", invocation = "update", hasUI = tr
   };
   const modules = {
     semver,
-    "@earendil-works/pi-tui": { Container, Spacer, Text, visibleWidth },
+    "@earendil-works/pi-tui": tuiModule,
     "@earendil-works/pi-coding-agent": {
       ExtensionSelectorComponent,
       VERSION: current,
@@ -181,8 +195,13 @@ function setup({ env = {}, current = "0.87.0", invocation = "update", hasUI = tr
       execPath: "/test/node", argv: ["/test/node", "/test/pi.js", ...argv], cwd: () => { if (cwdError) throw cwdError; return "/test/launch"; } },
     AbortSignal,
     fetch: () => { effects.push("fetch"); return version.promise; },
+    performance: { now: () => now },
     setTimeout: (callback, delay) => {
-      assert.equal(delay, 1500);
+      if (delay !== 1500) {
+        const timer = { callback, delay, unref() {} };
+        timers.add(timer);
+        return timer;
+      }
       timers.add(callback);
       queueMicrotask(() => { if (timers.delete(callback)) callback(); });
       return callback;
@@ -212,6 +231,13 @@ function setup({ env = {}, current = "0.87.0", invocation = "update", hasUI = tr
   return {
     prompts, notices, effects, executions, restarts, loaders, loaderInstances, timers, settingsCreates,
     handlers, commands, confirmations, widgets, styles,
+    get widget() { return widget; },
+    advance(ms) {
+      now += ms;
+      const [timer] = timers;
+      timers.delete(timer);
+      timer.callback();
+    },
     emit: (type, reason = "startup") => handlers.get(type)({ type, reason }, ctx),
     env: sandbox.process.env,
     command: (args = "") => commands.get("update").handler(args, ctx),
@@ -225,30 +251,52 @@ function setup({ env = {}, current = "0.87.0", invocation = "update", hasUI = tr
   };
 }
 
-for (const [latest, packages, what] of [
-  ["99.0.0", [], "Pi update"],
-  ["0.87.0", ["one"], "extension updates"],
-  ["99.0.0", ["one", "two"], "Pi and extension updates"],
-]) {
-  test(`startup shows one signed widget without blocking: ${what}`, async () => {
-    const check = setup();
-    assert.deepEqual(check.effects, []);
-    assert.equal(check.emit("session_start"), undefined);
+const hint = "pi-updater: /update installs them without leaving the session.";
+
+test("startup waits for both checks without blocking and uses plain bold accent outside truecolor", async () => {
+  const check = setup();
+  assert.equal(check.emit("session_start"), undefined);
+  await setImmediate();
+  assert.deepEqual(check.effects, ["fetch", "extension check"]);
+  check.resolveVersion("99.0.0");
+  await setImmediate();
+  assert.deepEqual(check.widgets, []);
+  check.resolveExtensions(["one", "two"]);
+  await setImmediate();
+  assert.deepEqual(check.widgets, [{ key: "pi-updater", lines: [hint], placement: "aboveEditor" }]);
+  assert.deepEqual(check.styles, [
+    ["accent", "/update"], ["bold", "/update"], ["warning", "pi-updater:"],
+    ["muted", " installs them without leaving the session."],
+  ]);
+  assert.equal(check.timers.size, 0);
+  assert.deepEqual(check.notices, []);
+  assert.deepEqual(check.loaders, []);
+});
+
+for (const appearance of ["dark", "light"]) {
+  test(`the ${appearance} sweep animates just /update and stops on dismissal`, async () => {
+    const check = setup({ appearance });
+    check.emit("session_start");
+    check.resolveVersion("99.0.0");
+    check.resolveExtensions([]);
     await setImmediate();
-    assert.deepEqual(check.effects, ["fetch", "extension check"]);
-    check.resolveVersion(latest);
-    await setImmediate();
-    assert.deepEqual(check.widgets, []);
-    check.resolveExtensions(packages);
-    await setImmediate();
-    const tail = ` to install the ${what} without leaving this session.`;
-    assert.deepEqual(check.widgets, [{
-      key: "pi-updater", lines: [`pi-updater: run /update${tail}`], placement: "aboveEditor",
-    }]);
-    assert.deepEqual(check.styles, [["muted", "pi-updater: run "], ["accent", "/update"], ["muted", tail]]);
-    assert.deepEqual(check.notices, []);
-    assert.deepEqual(check.loaders, []);
-    assert.deepEqual(check.env, {});
+    const first = check.widget.render(80)[0];
+    assert.equal(check.timers.size, 1);
+    assert.equal([...check.timers][0].delay, 50);
+    check.advance(600);
+    const crest = check.widget.render(80)[0];
+    assert.notEqual(crest, first);
+    assert.equal(util.stripVTControlCharacters(crest).trim(), hint);
+    assert.match(crest, /pi-updater: \x1b\[38;2;/);
+    check.advance(600);
+    check.widget.render(80);
+    assert.equal([...check.timers][0].delay, 2400);
+    check.widget.invalidate();
+    assert.equal(check.timers.size, 0);
+    check.widget.render(80);
+    assert.equal(check.timers.size, 1);
+    check.emit("input");
+    assert.equal(check.timers.size, 0);
   });
 }
 
@@ -271,7 +319,7 @@ test("PI_SKIP_VERSION_CHECK only skips the startup version check", async () => {
   check.resolveExtensions(["example"]);
   await setImmediate();
   assert.deepEqual(check.effects, ["extension check"]);
-  assert.match(check.widgets[0].lines[0], /install the extension updates/);
+  assert.equal(check.widgets[0].lines[0], hint);
 });
 
 for (const action of ["input", "session_shutdown", "/update", "/update --test"]) {
@@ -346,6 +394,17 @@ test("each /update checks both sources even when automatic version checks are di
   assert.deepEqual(check.effects, ["fetch", "extension check", "fetch", "extension check"]);
   assert.deepEqual(check.notices.at(-1), { message: "Pi and extensions are up to date.", type: "info" });
   assert.deepEqual(check.prompts, []);
+});
+
+test("unknown arguments cannot start a real update", async () => {
+  for (const args of ["--help", "--extensions", "--test extra"]) {
+    const check = setup();
+    check.resolveVersion("99.0.0");
+    check.resolveExtensions([]);
+    await check.command(args);
+    assert.deepEqual(check.notices, [{ message: "Usage: /update or /update --test", type: "warning" }]);
+    assert.deepEqual(check.effects, []);
+  }
 });
 
 test("offline /update does not check or install", async () => {
@@ -508,6 +567,20 @@ for (const [changedPackage, expected, confirmReload, unreadableRevision] of [
     assert.equal(check.effects.includes("reload"), confirmReload);
     assert.deepEqual(check.restarts, []);
     assert.equal(check.effects.filter(effect => effect === "extension check").length, 1);
+  });
+}
+
+for (const latest of ["0.87.0", "99.0.0"]) {
+  test(`partial failure after updating a package missed by the initial check: Pi ${latest}`, async () => {
+    const check = setup({
+      choice: "Update all", partialInstall: true, changedPackage: "npm", confirmReload: true,
+      installResult: { code: 1, stdout: "", stderr: "git failed" },
+    });
+    check.resolveVersion(latest);
+    check.resolveExtensions(["example.com/other-extension"]);
+    await check.command();
+    assert.deepEqual(check.confirmations, [{ title: "Reload updated extensions?", message: "example-extension" }]);
+    assert.equal(check.effects.at(-1), "reload");
   });
 }
 
@@ -807,14 +880,13 @@ test("demo works offline without fetching or changing any state", async () => {
 });
 
 for (const options of [{ hasUI: false }, { mode: "rpc" }]) {
-  test(`demo requires an interactive terminal: ${JSON.stringify(options)}`, async () => {
+  test(`updates and demos require an interactive terminal: ${JSON.stringify(options)}`, async () => {
     const check = setup(options);
+    await check.command();
     await check.command("--test");
     assert.equal(check.prompts.length, 0);
     assert.equal(check.loaders.length, 0);
-    assert.deepEqual(check.notices, [{
-      message: "The update demo requires an interactive terminal.", type: "warning",
-    }]);
+    assert.deepEqual(check.notices, Array(2).fill({ message: "/update requires an interactive terminal.", type: "warning" }));
     assert.deepEqual(check.effects, []);
   });
 }

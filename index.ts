@@ -2,6 +2,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   ExtensionCommandContext,
+  Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
   VERSION,
@@ -12,11 +13,14 @@ import {
   getAgentDir,
   parseArgs,
 } from "@earendil-works/pi-coding-agent";
-import { Container, Spacer, Text, visibleWidth } from "@earendil-works/pi-tui";
+import {
+  Container, Spacer, Text, visibleWidth, colorToOklch, colorToRgb, foregroundAnsi,
+  mixColors, oklchColor, rgbColor, styleText, type Color, type TUI,
+} from "@earendil-works/pi-tui";
 import { compare, valid } from "semver";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 const LATEST_VERSION_URL = "https://pi.dev/api/latest-version";
@@ -49,6 +53,98 @@ function progress(target: UpdateTarget, { piLatest, extensions }: UpdateOffer): 
     parts.push(`${extensions.length} extension${extensions.length === 1 ? "" : "s"}`);
   }
   return `Updating ${parts.join(" and ")}...`;
+}
+
+function rgb(ansi: string) {
+  const match = /^\x1b\[38;2;(\d+);(\d+);(\d+)m$/.exec(ansi);
+  return match && rgbColor(+match[1], +match[2], +match[3]);
+}
+
+// Preserve the accent hue, but go beyond body text in the direction of
+// stronger contrast. L=0 and L=1 are OKLCH's lightness limits, not swatches.
+function peak({ accent, text }: { accent: Color; text: Color }) {
+  const a = colorToOklch(accent);
+  const body = colorToOklch(text).l;
+  const limit = body > a.l ? 1 : 0;
+  return oklchColor(body + 0.45 * (limit - body), a.c * 0.45, a.h);
+}
+
+// Pi exposes appearance but not the terminal canvas RGB on Theme. Use the
+// white reference luminance for light mode; tinted paper gives less contrast.
+let cachedCrest: { accent: string; color: Color } | undefined;
+function lightCrest(accent: Color) {
+  const key = foregroundAnsi(accent, "truecolor");
+  if (cachedCrest?.accent === key) return cachedCrest.color;
+  const a = colorToOklch(accent);
+  const white = oklchColor(1, 0, a.h);
+  const linear = (v: number) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  let low = 0, high = 1;
+  for (let i = 0; i < 10; i++) {
+    const amount = (low + high) / 2;
+    const { r, g, b } = colorToRgb(mixColors(accent, white, amount, "oklch"));
+    const y = 0.2126 * linear(r / 255) + 0.7152 * linear(g / 255) + 0.0722 * linear(b / 255);
+    if (1.05 / (y + 0.05) >= 3.1) low = amount;
+    else high = amount;
+  }
+  const color = mixColors(accent, white, low, "oklch");
+  cachedCrest = { accent: key, color };
+  return color;
+}
+
+// Sweep across /update for 1.2 seconds, then rest for 2.4 seconds.
+function sweep(theme: Theme, ms: number): { ansi: string; next?: number } {
+  const command = "/update";
+  const accent = theme.getColorMode() === "truecolor" && rgb(theme.getFgAnsi("accent"));
+  const phase = ms % 3600;
+  if (!accent || phase >= 1200) {
+    return { ansi: theme.bold(theme.fg("accent", command)), next: accent ? 3600 - phase : undefined };
+  }
+  const center = -2.5 + 11 * phase / 1200;
+  const highlight = theme.appearance === "light"
+    ? lightCrest(accent)
+    : peak({ accent, text: rgb(theme.getFgAnsi("text")) ?? theme.colors.text });
+  const ansi = [...command].map((letter, i) => {
+    const distance = Math.min(2.5, Math.abs(i - center));
+    const weight = 0.5 * (1 + Math.cos(Math.PI * distance / 2.5));
+    const fg = mixColors(accent, highlight, weight, "oklch");
+    return styleText(letter, { fg }, "truecolor");
+  }).join("");
+  return { ansi: theme.bold(ansi), next: Math.min(50, 1200 - phase) };
+}
+
+function shineWidget(ui: TUI, theme: Theme) {
+  const start = performance.now();
+  const row = new Text("", 1, 0);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // Redrawing other widgets must not postpone our next frame.
+  let dirty = true;
+  function advance() {
+    dirty = true;
+    ui.requestRender();
+  }
+  return {
+    render(width: number) {
+      if (dirty) {
+        const frame = sweep(theme, performance.now() - start);
+        row.setText(theme.fg("warning", "pi-updater:") + " " + frame.ansi
+          + theme.fg("muted", " installs them without leaving the session."));
+        dirty = false;
+        if (frame.next !== undefined) {
+          timer = setTimeout(advance, frame.next);
+          timer.unref();
+        }
+      }
+      return row.render(width);
+    },
+    invalidate() {
+      clearTimeout(timer);
+      dirty = true;
+      row.invalidate();
+    },
+    dispose() {
+      clearTimeout(timer);
+    },
+  };
 }
 
 function piUserAgent(): string {
@@ -123,7 +219,7 @@ function packageKey(pkg: { scope: string; source: string }): string {
 // updates we can verify for other packages after a partial failure.
 async function readPackageRevisions(pi: ExtensionAPI, ctx: ExtensionContext) {
   try {
-    const revisions = new Map<string, { version?: string; commit?: string }>();
+    const revisions = new Map<string, { name: string; version?: string; commit?: string }>();
     let complete = true;
     for (const pkg of createPackageManager(ctx).listConfiguredPackages()) {
       const { installedPath } = pkg;
@@ -146,7 +242,10 @@ async function readPackageRevisions(pi: ExtensionAPI, ctx: ExtensionContext) {
         if (!commit) complete = false;
       }
       if (!version && !commit) complete = false;
-      revisions.set(packageKey(pkg), { version, commit });
+      // A lookup can fail during the check but succeed during installation.
+      // Use a local name rather than exposing a raw git URL in the reload prompt.
+      const name = pkg.source.startsWith("npm:") ? pkg.source.slice(4) : basename(installedPath);
+      revisions.set(packageKey(pkg), { name, version, commit });
     }
     return { revisions, complete };
   } catch {
@@ -293,14 +392,7 @@ export default function (pi: ExtensionAPI) {
     startup = ctx;
     void checkUpdates(ctx, !!process.env.PI_SKIP_VERSION_CHECK).then(({ piLatest, extensions }) => {
       if (startup !== ctx || (!piLatest && !extensions.length)) return;
-      const what = piLatest
-        ? extensions.length ? "Pi and extension updates" : "Pi update"
-        : "extension updates";
-      const { theme } = ctx.ui;
-      const line = theme.fg("muted", "pi-updater: run ")
-        + theme.fg("accent", "/update")
-        + theme.fg("muted", ` to install the ${what} without leaving this session.`);
-      ctx.ui.setWidget(widgetKey, [line], { placement: "aboveEditor" });
+      ctx.ui.setWidget(widgetKey, shineWidget, { placement: "aboveEditor" });
     });
   });
   pi.on("input", dismissHint);
@@ -373,7 +465,7 @@ export default function (pi: ExtensionAPI) {
     const install = async () => {
       const before = target !== "self" ? await readPackageRevisions(pi, ctx) : undefined;
       const update = await runNativeUpdate(pi, target);
-      const compare = target === "extensions" ? update.ok : target === "all" && !update.ok;
+      const compare = target === "extensions" || (target === "all" && !update.ok);
       const after = before && compare ? await readPackageRevisions(pi, ctx) : undefined;
       return { update, before, after };
     };
@@ -393,14 +485,17 @@ export default function (pi: ExtensionAPI) {
     if (!update.ok) {
       ctx.ui.notify(formatInstallFailure(update.failure, command.display), "error");
       if (before && after) {
-        const changed = updates.filter((pkg) => {
-          const from = before.revisions.get(packageKey(pkg));
-          const to = after.revisions.get(packageKey(pkg));
-          return (from?.version && to?.version && from.version !== to.version)
-            || (from?.commit && to?.commit && from.commit !== to.commit);
-        });
+        const names = new Map(updates.map(pkg => [packageKey(pkg), pkg.displayName]));
+        const changed = new Set<string>();
+        for (const [key, from] of before.revisions) {
+          const to = after.revisions.get(key);
+          if ((from.version && to?.version && from.version !== to.version)
+            || (from.commit && to?.commit && from.commit !== to.commit)) {
+            changed.add(names.get(key) ?? from.name);
+          }
+        }
         // Let the user read the failure before a reload clears the screen.
-        if (changed.length && await ctx.ui.confirm("Reload updated extensions?", extensionNames(changed).join(", "))) {
+        if (changed.size && await ctx.ui.confirm("Reload updated extensions?", [...changed].join(", "))) {
           await ctx.reload();
         }
       }
@@ -412,7 +507,7 @@ export default function (pi: ExtensionAPI) {
       // same prompt back.
       if (before?.complete && after?.complete && isDeepStrictEqual(before.revisions, after.revisions)) {
         ctx.ui.notify(
-          [`Extensions were not updated: ${extensionNames(updates).join(", ")}`, update.output]
+          [`Extensions were not updated: ${offer.extensions.join(", ")}`, update.output]
             .filter(Boolean)
             .join("\n\n"),
           "warning",
@@ -500,15 +595,20 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.registerCommand("update", {
-    description: "Update Pi and extensions",
+    description: "Install updates in this session. Choose when both Pi and extensions need updating.",
     handler: async (rawArgs, ctx) => {
       dismissHint();
+      const args = rawArgs.trim();
+      if (args && args !== "--test") {
+        ctx.ui.notify("Usage: /update or /update --test", "warning");
+        return;
+      }
+      if (!ctx.hasUI || ctx.mode !== "tui") {
+        ctx.ui.notify("/update requires an interactive terminal.", "warning");
+        return;
+      }
       // The demo uses the real presentation with fixture data and an inert installer.
-      if (rawArgs?.trim() === "--test") {
-        if (!ctx.hasUI || ctx.mode !== "tui") {
-          ctx.ui.notify("The update demo requires an interactive terminal.", "warning");
-          return;
-        }
+      if (args === "--test") {
         ctx.ui.notify("Demo only. Nothing will be changed.", "info");
         const demo = { piLatest: "99.0.0", extensions: ["example-tools", "example-prompts"] };
         await showUpdatePrompt(ctx, demo, async (target) => {
