@@ -13,6 +13,7 @@ import {
   parseArgs,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, visibleWidth } from "@earendil-works/pi-tui";
+import { compare, valid } from "semver";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -34,37 +35,20 @@ interface UpdateOffer {
   extensions: string[];
 }
 
-interface ParsedVersion {
-  major: number;
-  minor: number;
-  patch: number;
-  prerelease?: string;
-}
-
-function parseVersion(version: string): ParsedVersion | undefined {
-  const match = version
-    .trim()
-    .match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/);
-  if (!match) return undefined;
-  return {
-    major: Number.parseInt(match[1], 10),
-    minor: Number.parseInt(match[2], 10),
-    patch: Number.parseInt(match[3], 10),
-    prerelease: match[4],
-  };
-}
-
 function isNewer(candidate: string, current: string): boolean {
-  const left = parseVersion(candidate);
-  const right = parseVersion(current);
-  if (!left || !right) return false;
-  if (left.major !== right.major) return left.major > right.major;
-  if (left.minor !== right.minor) return left.minor > right.minor;
-  if (left.patch !== right.patch) return left.patch > right.patch;
-  if (left.prerelease === right.prerelease) return false;
-  if (!left.prerelease) return true;
-  if (!right.prerelease) return false;
-  return left.prerelease.localeCompare(right.prerelease) > 0;
+  // Match Pi's isNewerPackageVersion, including its non-semver fallback.
+  const left = valid(candidate.trim());
+  const right = valid(current.trim());
+  return left && right ? compare(left, right) > 0 : candidate.trim() !== current.trim();
+}
+
+function progress(target: UpdateTarget, { piLatest, extensions }: UpdateOffer): string {
+  const parts: string[] = [];
+  if (target !== "extensions") parts.push(`Pi ${VERSION} → ${piLatest}`);
+  if (target !== "self") {
+    parts.push(`${extensions.length} extension${extensions.length === 1 ? "" : "s"}`);
+  }
+  return `Updating ${parts.join(" and ")}...`;
 }
 
 function piUserAgent(): string {
@@ -116,6 +100,15 @@ async function checkForExtensionUpdates(ctx: ExtensionContext): Promise<Extensio
   } catch {
     return [];
   }
+}
+
+async function checkUpdates(ctx: ExtensionContext, skipPi = false) {
+  const [latest, extensions] = await Promise.all([
+    skipPi ? undefined : fetchLatestVersion(),
+    checkForExtensionUpdates(ctx),
+  ]);
+  const piLatest = latest && isNewer(latest, VERSION) ? latest : undefined;
+  return { latest, piLatest, extensions };
 }
 
 function extensionNames(updates: ExtensionUpdate[]): string[] {
@@ -284,6 +277,35 @@ async function runNativeUpdate(
 }
 
 export default function (pi: ExtensionAPI) {
+  const widgetKey = "pi-updater";
+  let startup: ExtensionContext | undefined;
+
+  function dismissHint() {
+    const ctx = startup;
+    startup = undefined;
+    ctx?.ui.setWidget(widgetKey, undefined);
+  }
+
+  pi.on("session_start", (event, ctx) => {
+    if (event.reason !== "startup" || !ctx.hasUI || ctx.mode !== "tui" || process.env.PI_OFFLINE) return;
+    // Pi suffixes duplicate extension commands with :1, :2, etc.
+    if (!pi.getCommands().some((cmd) => cmd.source === "extension" && cmd.name === "update")) return;
+    startup = ctx;
+    void checkUpdates(ctx, !!process.env.PI_SKIP_VERSION_CHECK).then(({ piLatest, extensions }) => {
+      if (startup !== ctx || (!piLatest && !extensions.length)) return;
+      const what = piLatest
+        ? extensions.length ? "Pi and extension updates" : "Pi update"
+        : "extension updates";
+      const { theme } = ctx.ui;
+      const line = theme.fg("muted", "pi-updater: run ")
+        + theme.fg("accent", "/update")
+        + theme.fg("muted", ` to install the ${what} without leaving this session.`);
+      ctx.ui.setWidget(widgetKey, [line], { placement: "aboveEditor" });
+    });
+  });
+  pi.on("input", dismissHint);
+  pi.on("session_shutdown", dismissHint);
+
   function canAutoRestart(ctx: ExtensionContext): boolean {
     return ctx.hasUI && !!process.stdin.isTTY && !!process.stdout.isTTY;
   }
@@ -336,7 +358,7 @@ export default function (pi: ExtensionAPI) {
   async function doInstall(
     ctx: ExtensionCommandContext,
     target: UpdateTarget,
-    piLatest: string | undefined,
+    offer: UpdateOffer,
     updates: ExtensionUpdate[],
   ) {
     // Installing mid-run would restart or reload under the running agent.
@@ -356,7 +378,7 @@ export default function (pi: ExtensionAPI) {
       return { update, before, after };
     };
     const result = await ctx.ui.custom<Awaited<ReturnType<typeof install>> | null>((tui, theme, _kb, done) => {
-      const loader = new BorderedLoader(tui, theme, `Running ${command.display}...`, {
+      const loader = new BorderedLoader(tui, theme, progress(target, offer), {
         cancellable: false,
       });
       install().then(done).catch((error) => {
@@ -402,7 +424,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const latest = piLatest ?? "latest";
+    const latest = offer.piLatest;
     const restartTip = ctx.sessionManager.getSessionFile()
       ? "Tip: run `pi -c` to continue this session."
       : "Tip: run `pi --no-session` to continue without a saved session.";
@@ -420,8 +442,6 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    // No confirmation: choosing the update option was the consent, and the
-    // restart relaunches straight into the current session.
     const ok = await restartPi(ctx, args);
     if (ok) {
       ctx.shutdown();
@@ -440,20 +460,16 @@ export default function (pi: ExtensionAPI) {
     install: (target: UpdateTarget) => Promise<void>,
   ) {
     const { piLatest, extensions } = offer;
-    const actions = new Map<string, UpdateTarget>();
-    if (piLatest && extensions.length) {
-      actions.set("Update all", "all");
-      actions.set("Pi only", "self");
-      actions.set("Extensions only", "extensions");
-    } else if (piLatest) {
-      actions.set("Update Pi", "self");
-    } else {
-      actions.set("Update extensions", "extensions");
-    }
+    if (!piLatest) return install("extensions");
+    if (!extensions.length) return install("self");
 
+    const actions = new Map<string, UpdateTarget>([
+      ["Update all", "all"],
+      ["Pi only", "self"],
+      ["Extensions only", "extensions"],
+    ]);
     const target = await ctx.ui.custom<UpdateTarget | undefined>((_tui, theme, _kb, done) => {
-      const rows: [string, string][] = [];
-      if (piLatest) rows.push(["Pi", `${VERSION} → ${piLatest}`]);
+      const rows: [string, string][] = [["Pi", `${VERSION} → ${piLatest}`]];
       extensions.forEach((name, i) => rows.push([i === 0 ? "Extensions" : "", name]));
 
       const selector = new ExtensionSelectorComponent(
@@ -486,6 +502,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("update", {
     description: "Update Pi and extensions",
     handler: async (rawArgs, ctx) => {
+      dismissHint();
       // The demo uses the real presentation with fixture data and an inert installer.
       if (rawArgs?.trim() === "--test") {
         if (!ctx.hasUI || ctx.mode !== "tui") {
@@ -493,12 +510,10 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         ctx.ui.notify("Demo only. Nothing will be changed.", "info");
-        await showUpdatePrompt(ctx, {
-          piLatest: "99.0.0",
-          extensions: ["example-tools", "example-prompts"],
-        }, async (target) => {
+        const demo = { piLatest: "99.0.0", extensions: ["example-tools", "example-prompts"] };
+        await showUpdatePrompt(ctx, demo, async (target) => {
           const completed = await ctx.ui.custom<boolean>((tui, theme, _kb, done) => {
-            const loader = new BorderedLoader(tui, theme, `Demo: ${UPDATE_COMMANDS[target].display}...`);
+            const loader = new BorderedLoader(tui, theme, `Demo: ${progress(target, demo)}`);
             const timer = setTimeout(() => done(true), 1500);
             loader.onAbort = () => {
               clearTimeout(timer);
@@ -517,27 +532,20 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      const result = await ctx.ui.custom<{
-        latest: string | undefined;
-        extensions: ExtensionUpdate[];
-      } | null>((tui, theme, _kb, done) => {
+      const result = await ctx.ui.custom<Awaited<ReturnType<typeof checkUpdates>> | null>((tui, theme, _kb, done) => {
         const loader = new BorderedLoader(tui, theme, "Checking for updates...");
         loader.onAbort = () => done(null);
-        Promise.all([fetchLatestVersion(), checkForExtensionUpdates(ctx)])
-          .then(([latest, extensions]) => done({ latest, extensions }))
-          .catch(() => done(null));
+        checkUpdates(ctx).then(done).catch(() => done(null));
         return loader;
       });
 
       if (!result) return;
 
-      const { latest, extensions } = result;
+      const { latest, piLatest, extensions } = result;
       if (!latest && !extensions.length) {
         ctx.ui.notify("Could not check for Pi updates.", "error");
         return;
       }
-
-      const piLatest = latest && isNewer(latest, VERSION) ? latest : undefined;
 
       if (!piLatest && extensions.length === 0) {
         ctx.ui.notify("Pi and extensions are up to date.", "info");
@@ -545,7 +553,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       const offer = { piLatest, extensions: extensionNames(extensions) };
-      await showUpdatePrompt(ctx, offer, (target) => doInstall(ctx, target, piLatest, extensions));
+      await showUpdatePrompt(ctx, offer, (target) => doInstall(ctx, target, offer, extensions));
     },
   });
 }

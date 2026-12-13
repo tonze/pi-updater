@@ -29,6 +29,9 @@
     "README.md",
     "CHANGELOG.md"
   ],
+  "dependencies": {
+    "semver": "^7.8.5"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
@@ -45,6 +48,7 @@
     "@earendil-works/pi-coding-agent": "^1.5.2",
     "@earendil-works/pi-tui": "^1.5.2",
     "@types/node": "^25.3.2",
+    "@types/semver": "^7.8.0",
     "typescript": "^5.9.3"
   }
 }

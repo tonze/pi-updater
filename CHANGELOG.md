@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- Pi already shows its own update notices. To avoid duplicates, pi-updater no longer checks for updates at startup, shows a startup notice or suppresses Pi's notices.
+- Pi's startup banners stay visible. pi-updater checks in the background and adds one line above the editor about `/update` when updates are available. The line disappears on your first prompt or when you run `/update`.
+- Run `/update` instead of quitting your session to run `pi update` in the shell. If only Pi or only extensions need updating, installation starts immediately. If both do, choose what to install. Pi restarts in the same session when possible. Extension-only updates reload in place.
+- Progress shows the Pi version change, the extension count or both. `/update --test` simulates the choices and progress offline.
+- Prerelease versions now sort the same way as Pi's. For example, `beta.10` comes after `beta.9`.
 - Removed `Ignore <version>` and the version cache. If `update-cache.json` exists in Pi's agent directory, pi-updater leaves it in place and no longer reads or writes it.
-- Run `/update` inside Pi to check on demand and choose what to install. Pi updates still restart the current session when possible. Extension-only updates still reload in place. `/update --test` still previews the prompt offline.
 - The update prompt now switches between columns and stacked details when you resize the terminal. It keeps your selection.
 - If **Update all** fails after updating extensions, pi-updater lists the extensions that changed on disk and offers to reload them. Failure notices show command output before error output.
 - When you quit a restarted Pi session, pi-updater no longer starts the old terminal UI again.

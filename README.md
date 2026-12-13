@@ -1,7 +1,7 @@
 # pi-updater
 
-Run `/update` in [Pi](https://pi.dev) to check for updates and choose what to
-install without leaving your session.
+Run `/update` in [Pi](https://pi.dev) to install Pi and extension updates
+without leaving your session.
 
 - npm: https://www.npmjs.com/package/pi-updater
 - repo: https://github.com/tonze/pi-updater
@@ -10,11 +10,13 @@ install without leaving your session.
 
 *Simulated updates.*
 
-Pi checks for updates at startup. pi-updater checks on demand and installs
-updates with Pi's native `pi update` command.
+Pi's startup banners tell you what's available. pi-updater checks in the
+background and adds one line above the editor when it finds updates:
 
-If you're upgrading pi-updater, you'll still see Pi's startup notices, but
-not a second notice from the extension.
+> pi-updater: run /update to install the Pi and extension updates without leaving this session.
+
+The line names only the kind of update available. It disappears when you
+send your first prompt or run `/update`.
 
 ## Installation
 
@@ -30,9 +32,12 @@ pi install npm:pi-updater@0.5.1
 
 ## Usage
 
-Run `/update` in an interactive Pi terminal. It checks Pi's update service
-and asks Pi's package manager for available extension updates. Pinned and
-local packages are excluded.
+Run `/update` in an interactive Pi terminal. It checks again, then installs
+with Pi's own `pi update` command. Pinned and local packages are excluded.
+
+**If only Pi or only extensions have updates, installation starts immediately.**
+Pi restarts in the same session when possible. Extension-only updates reload
+in place.
 
 When both have updates, use the arrow keys to choose and Enter to install:
 
@@ -42,15 +47,14 @@ When both have updates, use the arrow keys to choose and Enter to install:
 | **Pi only** | `pi update --self` | Restart Pi in the current session |
 | **Extensions only** | `pi update --extensions` | Reload extensions in place |
 
-If only one has updates, the prompt offers **Update Pi** or **Update extensions**.
 Press Esc or Ctrl+C to cancel the check or close the prompt. Once installation
 starts, you can't cancel it.
 
 If **Update all** fails after updating extensions, pi-updater shows which
 extensions changed on disk and asks whether to reload them.
 
-`PI_OFFLINE=1` disables the check. `PI_SKIP_VERSION_CHECK` doesn't affect
-manual checks.
+`PI_OFFLINE=1` disables startup and manual checks. `PI_SKIP_VERSION_CHECK`
+skips only the Pi version check at startup. `/update` still checks both.
 
 ### Restarts
 

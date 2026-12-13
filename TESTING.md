@@ -8,10 +8,8 @@ npm test
 npm run typecheck
 ```
 
-The tests run Pi's selector with simulated updates. They check that loading
-the extension leaves startup to Pi, then exercise `/update`, cancellation,
-the demo, installation, reload and restart. Network calls and installation
-are mocked.
+The tests cover the startup line, direct installs, Pi's selector, cancellation,
+the demo, reload and restart. Network calls and installation are mocked.
 
 `npm run typecheck` checks against the Pi version in `package-lock.json`. Also verify extension loading and type compatibility against current Pi when changing the extension APIs.
 

@@ -6,6 +6,7 @@ import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import * as semver from "semver";
 import { ExtensionSelectorComponent, initTheme, parseArgs } from "@earendil-works/pi-coding-agent";
 import { Container, getKeybindings, Spacer, Text, visibleWidth } from "@earendil-works/pi-tui";
 
@@ -24,7 +25,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
+function setup({ env = {}, current = "0.87.0", invocation = "update", hasUI = true, width = 80, cancelKey = "\x1b",
   choice, abortLoader = false, mode = "tui", installResult, onSelector,
   partialInstall = false, confirmReload = false, restartError,
   projectTrusted = true, idle = true, installedVersion, restartStatus,
@@ -34,6 +35,8 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
   const version = deferred();
   const extensions = deferred();
   const notices = [];
+  const widgets = [];
+  const styles = [];
   const prompts = [];
   const confirmations = [];
   const effects = [];
@@ -54,7 +57,8 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
     requestRender() { effects.push("render"); },
   };
   const ui = {
-    theme: { fg: (_color, text) => text },
+    theme: { fg: (color, text) => { styles.push([color, text]); return text; } },
+    setWidget: (key, lines, opts) => widgets.push({ key, lines: lines && Array.from(lines), placement: opts?.placement }),
     notify: (message, type) => notices.push({ message, type }),
     confirm: async (title, message) => {
       confirmations.push({ title, message });
@@ -95,10 +99,11 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
     },
   };
   const modules = {
+    semver,
     "@earendil-works/pi-tui": { Container, Spacer, Text, visibleWidth },
     "@earendil-works/pi-coding-agent": {
       ExtensionSelectorComponent,
-      VERSION: "0.87.0",
+      VERSION: current,
       getAgentDir: () => "/test/agent",
       parseArgs,
       BorderedLoader: class {
@@ -187,6 +192,7 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
   runInNewContext(source, sandbox, { filename: "index.js" });
   exports.default({
     on: (event, handler) => handlers.set(event, handler),
+    getCommands: () => [{ source: "extension", name: invocation }, { source: "prompt", name: "update" }],
     registerCommand: (name, command) => commands.set(name, command),
     exec: async (program, args, options) => {
       if (program === "git") {
@@ -205,7 +211,8 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
 
   return {
     prompts, notices, effects, executions, restarts, loaders, loaderInstances, timers, settingsCreates,
-    handlers, commands, confirmations,
+    handlers, commands, confirmations, widgets, styles,
+    emit: (type, reason = "startup") => handlers.get(type)({ type, reason }, ctx),
     env: sandbox.process.env,
     command: (args = "") => commands.get("update").handler(args, ctx),
     resolveVersion: (latest) => version.resolve({ ok: true, json: async () => ({ version: latest }) }),
@@ -218,20 +225,104 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
   };
 }
 
-test("loading only registers /update and leaves Pi's startup checks and files alone", async () => {
-  const env = { PI_SKIP_VERSION_CHECK: "user", PI_UPDATER_SUPPRESS_STARTUP_CHECK: "1" };
-  for (const initial of [{}, env]) {
-    const check = setup({ env: initial });
-    await setImmediate();
-    assert.deepEqual([...check.commands.keys()], ["update"]);
-    assert.equal(check.commands.get("update").description, "Update Pi and extensions");
-    assert.equal(check.handlers.size, 0);
-    assert.deepEqual(check.env, initial);
+for (const [latest, packages, what] of [
+  ["99.0.0", [], "Pi update"],
+  ["0.87.0", ["one"], "extension updates"],
+  ["99.0.0", ["one", "two"], "Pi and extension updates"],
+]) {
+  test(`startup shows one signed widget without blocking: ${what}`, async () => {
+    const check = setup();
     assert.deepEqual(check.effects, []);
+    assert.equal(check.emit("session_start"), undefined);
+    await setImmediate();
+    assert.deepEqual(check.effects, ["fetch", "extension check"]);
+    check.resolveVersion(latest);
+    await setImmediate();
+    assert.deepEqual(check.widgets, []);
+    check.resolveExtensions(packages);
+    await setImmediate();
+    const tail = ` to install the ${what} without leaving this session.`;
+    assert.deepEqual(check.widgets, [{
+      key: "pi-updater", lines: [`pi-updater: run /update${tail}`], placement: "aboveEditor",
+    }]);
+    assert.deepEqual(check.styles, [["muted", "pi-updater: run "], ["accent", "/update"], ["muted", tail]]);
     assert.deepEqual(check.notices, []);
-    assert.deepEqual(check.prompts, []);
+    assert.deepEqual(check.loaders, []);
+    assert.deepEqual(check.env, {});
+  });
+}
+
+test("only a TUI startup with an unambiguous /update runs background checks", async () => {
+  for (const [options, reason] of [
+    [{ env: { PI_OFFLINE: "1" } }], [{ mode: "rpc" }], [{ hasUI: false }], [{ invocation: "update:1" }],
+    [{}, "reload"], [{}, "resume"], [{}, "new"], [{}, "fork"],
+  ]) {
+    const check = setup(options);
+    check.emit("session_start", reason);
+    await setImmediate();
+    assert.deepEqual(check.effects, []);
+    assert.deepEqual(check.widgets, []);
   }
 });
+
+test("PI_SKIP_VERSION_CHECK only skips the startup version check", async () => {
+  const check = setup({ env: { PI_SKIP_VERSION_CHECK: "1" } });
+  check.emit("session_start");
+  check.resolveExtensions(["example"]);
+  await setImmediate();
+  assert.deepEqual(check.effects, ["extension check"]);
+  assert.match(check.widgets[0].lines[0], /install the extension updates/);
+});
+
+for (const action of ["input", "session_shutdown", "/update", "/update --test"]) {
+  test(`${action} removes the startup widget and invalidates pending checks`, async () => {
+    for (const late of [false, true]) {
+      const check = setup();
+      check.emit("session_start");
+      const finish = async () => {
+        check.resolveVersion("99.0.0");
+        check.resolveExtensions(["one"]);
+        await setImmediate();
+      };
+      if (!late) await finish();
+      const result = action.startsWith("/") ? check.command(action.slice(7)) : check.emit(action);
+      if (late) await finish();
+      await result;
+      assert.equal(check.widgets.filter(w => w.lines).length, late ? 0 : 1);
+      assert.equal(check.widgets.at(-1)?.lines, undefined);
+      if (action === "/update") assert.deepEqual(check.effects, ["fetch", "extension check", "fetch", "extension check"]);
+    }
+  });
+}
+
+test("failed startup checks are silent", async () => {
+  const check = setup();
+  check.emit("session_start");
+  check.rejectVersion();
+  check.resolveExtensions([]);
+  await setImmediate();
+  assert.deepEqual(check.widgets, []);
+  assert.deepEqual(check.notices, []);
+});
+
+for (const [current, latest, newer] of [
+  ["1.11.0-beta.9", "1.11.0-beta.10", true],
+  ["1.11.0-beta.10", "1.11.0-beta.9", false],
+  ["1.11.0-beta.10", "1.11.0", true],
+  ["1.11.0", "1.11.0-beta.10", false],
+  ["1.11.0+build.1", "v1.11.0+build.2", false],
+  ["1.11.0", "1.11.0", false],
+  ["custom", "1.11.0", true],
+]) {
+  test(`Pi version order: ${current} → ${latest}`, async () => {
+    const check = setup({ current });
+    check.emit("session_start");
+    check.resolveVersion(latest);
+    check.resolveExtensions([]);
+    await setImmediate();
+    assert.equal(check.widgets.length, Number(newer));
+  });
+}
 
 for (const projectTrusted of [false, true]) {
   test(`extension checks follow Pi's project trust decision: trusted ${projectTrusted}`, async () => {
@@ -317,26 +408,24 @@ test("the selector shows and uses Pi's configured cancel key", async (t) => {
   assert.deepEqual(check.loaders, []);
 });
 
-test("the Pi-only selector has one explicit action", async () => {
-  const check = setup();
-  const command = check.command();
-  check.resolveVersion("99.0.0");
-  check.resolveExtensions([]);
-  await command;
-  assert.deepEqual(check.prompts[0].slice(2, -4), [
-    " Updates", "", " Pi           0.87.0 → 99.0.0", "", " → Update Pi",
-  ]);
-});
-
-test("package updates are still offered when the version check fails", async () => {
-  const check = setup();
+test("a failed Pi check still permits direct extension updates", async () => {
+  const check = setup({ installResult: success });
   const command = check.command();
   check.rejectVersion();
   check.resolveExtensions(["@scope/example"]);
   await command;
-  assert.deepEqual(check.prompts[0].slice(2, -4), [
-    " Updates", "", " Extensions   @scope/example", "", " → Update extensions",
-  ]);
+  assert.deepEqual(check.prompts, []);
+  assert.equal(check.loaders.at(-1), "Updating 1 extension...");
+  assert.ok(check.effects.includes("reload"));
+});
+
+test("combined progress names the version and counts distinct extensions", async () => {
+  const check = setup({ choice: "Update all", installResult: success });
+  const command = check.command();
+  check.resolveVersion("99.0.0");
+  check.resolveExtensions(["one", "two", "three", "one"]);
+  await command;
+  assert.equal(check.loaders.at(-1), "Updating Pi 0.87.0 → 99.0.0 and 3 extensions...");
 });
 
 test("narrow selectors stack details, wrap long package names and keep the choices", async () => {
@@ -388,7 +477,7 @@ for (const [choice, latest, extensions, flags] of [
     check.resolveVersion(latest);
     check.resolveExtensions(extensions);
     await command;
-    assert.equal(check.prompts.length, 1);
+    assert.equal(check.prompts.length, latest === "99.0.0" && extensions.length ? 1 : 0);
     assert.deepEqual(check.executions, [{
       program: "/test/node", args: ["/test/pi.js", "update", ...flags], options: { timeout: 300_000 },
     }]);
@@ -650,7 +739,7 @@ test("the install loader cannot be cancelled; the check loader can", async () =>
   check.resolveVersion("99.0.0");
   check.resolveExtensions([]);
   await command;
-  assert.deepEqual(check.loaders, ["Checking for updates...", "Running pi update --self..."]);
+  assert.deepEqual(check.loaders, ["Checking for updates...", "Updating Pi 0.87.0 → 99.0.0..."]);
   const [checking, install] = check.loaderInstances;
   assert.equal(checking.options, undefined);
   assert.equal(typeof checking.loader.onAbort, "function");
@@ -664,7 +753,7 @@ test("a busy session refuses to install from /update", async () => {
   check.resolveVersion("99.0.0");
   check.resolveExtensions([]);
   await command;
-  assert.equal(check.prompts.length, 1);
+  assert.equal(check.prompts.length, 0);
   assert.deepEqual(check.executions, []);
   assert.deepEqual(check.notices.at(-1), {
     message: "Pi is busy. Run /update when it finishes.", type: "warning",
@@ -672,10 +761,10 @@ test("a busy session refuses to install from /update", async () => {
   assert.ok(!check.effects.some((effect) => ["install", "reload", "restart", "shutdown"].includes(effect)));
 });
 
-for (const [choice, command] of [
-  ["Update all", "pi update --all"],
-  ["Pi only", "pi update --self"],
-  ["Extensions only", "pi update --extensions"],
+for (const [choice, message] of [
+  ["Update all", "Updating Pi 0.87.0 → 99.0.0 and 2 extensions..."],
+  ["Pi only", "Updating Pi 0.87.0 → 99.0.0..."],
+  ["Extensions only", "Updating 2 extensions..."],
   [null, undefined],
 ]) {
   test(`demo shows all three update types without side effects: ${choice ?? "dismiss"}`, async () => {
@@ -687,8 +776,8 @@ for (const [choice, command] of [
       " → Update all", "   Pi only", "   Extensions only",
     ]);
     const demoNotice = { message: "Demo only. Nothing will be changed.", type: "info" };
-    if (command) {
-      assert.deepEqual(check.loaders, [`Demo: ${command}...`]);
+    if (message) {
+      assert.deepEqual(check.loaders, [`Demo: ${message}`]);
       assert.deepEqual(check.notices, [demoNotice, { message: "Demo complete. Nothing changed.", type: "info" }]);
     } else {
       assert.equal(check.loaders.length, 0);
