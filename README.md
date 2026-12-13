@@ -3,7 +3,7 @@
 Run `/update` in [Pi](https://pi.dev) to install Pi and extension updates
 without leaving your session.
 
-<img width="900" alt="Pi shows both update banners. The /update command opens the chooser, then Update all starts installing Pi and two extensions." src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-demo.gif" />
+<img width="900" alt="Pi shows both update banners. Running /update and choosing Update all installs updates for Pi, pi-subagents and @aliou/pi-processes." src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-demo.gif" />
 
 [npm](https://www.npmjs.com/package/pi-updater) · [GitHub](https://github.com/tonze/pi-updater)
 
@@ -41,7 +41,7 @@ in place. If nothing needs updating, Pi shows “Pi and extensions are up to dat
 
 When both have updates, use the arrow keys to choose and Enter to install:
 
-<img width="900" alt="The chooser lists Pi 1.9.1 to 1.10.0 and two extensions above Update all, Pi only and Extensions only." src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-prompt.png" />
+<img width="900" alt="The chooser lists Pi 1.9.1 to 1.10.0, pi-subagents and @aliou/pi-processes above Update all, Pi only and Extensions only." src="https://raw.githubusercontent.com/tonze/pi-updater/main/docs/images/update-prompt.png" />
 
 *Update all is selected by default when both Pi and extensions have updates.*
 
