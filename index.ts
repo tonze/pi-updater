@@ -12,7 +12,7 @@ import {
   getAgentDir,
   parseArgs,
 } from "@earendil-works/pi-coding-agent";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { Container, Spacer, Text, visibleWidth } from "@earendil-works/pi-tui";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -26,6 +26,8 @@ const UPDATE_COMMANDS = {
 } as const;
 
 type UpdateTarget = keyof typeof UPDATE_COMMANDS;
+
+type ExtensionUpdate = Awaited<ReturnType<DefaultPackageManager["checkForAvailableUpdates"]>>[number];
 
 interface UpdateOffer {
   piLatest?: string;
@@ -108,26 +110,30 @@ function createPackageManager(ctx: ExtensionContext): DefaultPackageManager {
  * the same code path behind pi's startup "Package Updates Available" banner.
  * Network or npm failures and a stale ctx mean no extension offer.
  */
-async function checkForExtensionUpdates(ctx: ExtensionContext): Promise<string[]> {
+async function checkForExtensionUpdates(ctx: ExtensionContext): Promise<ExtensionUpdate[]> {
   try {
-    const updates = await createPackageManager(ctx).checkForAvailableUpdates();
-    return [...new Set(updates.map((update) => update.displayName))];
+    return await createPackageManager(ctx).checkForAvailableUpdates();
   } catch {
     return [];
   }
 }
 
-/**
- * What is installed for every configured package: its package.json version
- * and, for a git checkout, its commit. Undefined when that cannot be read.
- */
-async function readPackageRevisions(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-): Promise<string | undefined> {
+function extensionNames(updates: ExtensionUpdate[]): string[] {
+  return [...new Set(updates.map((update) => update.displayName))];
+}
+
+function packageKey(pkg: { scope: string; source: string }): string {
+  return `${pkg.scope}:${pkg.source}`;
+}
+
+// An unreadable package prevents an "unchanged" verdict, but shouldn't hide
+// updates we can verify for other packages after a partial failure.
+async function readPackageRevisions(pi: ExtensionAPI, ctx: ExtensionContext) {
   try {
-    const revisions: string[] = [];
-    for (const { source, scope, installedPath } of createPackageManager(ctx).listConfiguredPackages()) {
+    const revisions = new Map<string, { version?: string; commit?: string }>();
+    let complete = true;
+    for (const pkg of createPackageManager(ctx).listConfiguredPackages()) {
+      const { installedPath } = pkg;
       if (!installedPath) continue;
       let version: string | undefined;
       try {
@@ -138,15 +144,18 @@ async function readPackageRevisions(
       }
       let commit: string | undefined;
       if (existsSync(join(installedPath, ".git"))) {
-        const git = await pi.exec("git", ["rev-parse", "HEAD"], { cwd: installedPath, timeout: 10_000 });
-        commit = git.stdout.trim();
-        if (git.code !== 0 || git.killed || !commit) throw new Error(`No commit for ${source}`);
+        try {
+          const git = await pi.exec("git", ["rev-parse", "HEAD"], { cwd: installedPath, timeout: 10_000 });
+          if (git.code === 0 && !git.killed) commit = git.stdout.trim();
+        } catch {
+          // A readable manifest can still show a version change.
+        }
+        if (!commit) complete = false;
       }
-      // Two unreadable snapshots would compare equal and hide a real update.
-      if (version === undefined && commit === undefined) throw new Error(`No revision for ${source}`);
-      revisions.push([scope, source, version, commit].join(" "));
+      if (!version && !commit) complete = false;
+      revisions.set(packageKey(pkg), { version, commit });
     }
-    return revisions.join("\n");
+    return { revisions, complete };
   } catch {
     return undefined;
   }
@@ -260,7 +269,7 @@ async function runNativeUpdate(
 ): Promise<NativeUpdateResult> {
   const cmd = currentPiCommand([...UPDATE_COMMANDS[target].args]);
   const result = await pi.exec(cmd.program, cmd.args, { timeout: 300_000 });
-  const output = [result.stderr, result.stdout].filter(Boolean).join("\n").trim();
+  const output = [result.stdout, result.stderr].filter(Boolean).join("\n").trim();
   // A timed-out process is killed and can report exit code 0; treat it as failure.
   if (result.killed || result.code !== 0) {
     return {
@@ -309,9 +318,17 @@ export default function (pi: ExtensionAPI) {
         stdio: "inherit",
         windowsHide: false,
       });
-      tui.start();
-      tui.requestRender(true);
-      done(!result.error && (result.status === null || result.status === 0));
+      // After a successful handoff the parent only has to shut down.
+      const ok = !result.error && (result.status === null || result.status === 0);
+      if (ok) {
+        // Fullscreen Pi renders its components once more as a transcript on
+        // shutdown. Drop the stopped parent's view, not the child's output.
+        tui.clear();
+      } else {
+        tui.start();
+        tui.requestRender(true);
+      }
+      done(ok);
       return { render: () => [], invalidate: () => {} };
     });
   }
@@ -319,7 +336,8 @@ export default function (pi: ExtensionAPI) {
   async function doInstall(
     ctx: ExtensionCommandContext,
     target: UpdateTarget,
-    offer: UpdateOffer,
+    piLatest: string | undefined,
+    updates: ExtensionUpdate[],
   ) {
     // Installing mid-run would restart or reload under the running agent.
     if (!ctx.isIdle()) {
@@ -328,51 +346,51 @@ export default function (pi: ExtensionAPI) {
     }
 
     const command = UPDATE_COMMANDS[target];
-    // Not cancellable: closing the loader would leave `pi update` running unseen.
-    const result = await ctx.ui.custom<{ output: string; unchanged: boolean } | null>((tui, theme, _kb, done) => {
+    // Pi can update packages before a self-update fails. Take both snapshots
+    // under the non-cancellable loader, before the user can start another run.
+    const install = async () => {
+      const before = target !== "self" ? await readPackageRevisions(pi, ctx) : undefined;
+      const update = await runNativeUpdate(pi, target);
+      const compare = target === "extensions" ? update.ok : target === "all" && !update.ok;
+      const after = before && compare ? await readPackageRevisions(pi, ctx) : undefined;
+      return { update, before, after };
+    };
+    const result = await ctx.ui.custom<Awaited<ReturnType<typeof install>> | null>((tui, theme, _kb, done) => {
       const loader = new BorderedLoader(tui, theme, `Running ${command.display}...`, {
         cancellable: false,
       });
-
-      // `pi update` exits 0 even when stale npm metadata kept every package at
-      // its old version, so compare what is installed before and after. This
-      // runs under the loader, which keeps the user from starting a run.
-      const install = async () => {
-        const before = target === "extensions" ? await readPackageRevisions(pi, ctx) : undefined;
-        const update = await runNativeUpdate(pi, target);
-        const unchanged =
-          update.ok && before !== undefined && before === (await readPackageRevisions(pi, ctx));
-        return { update, unchanged };
-      };
-
-      install()
-        .then(({ update, unchanged }) => {
-          if (update.ok) {
-            done({ output: update.output, unchanged });
-          } else {
-            ctx.ui.notify(formatInstallFailure(update.failure, command.display), "error");
-            done(null);
-          }
-        })
-        .catch((error) => {
-          ctx.ui.notify(
-            `Update failed: ${error instanceof Error ? error.message : String(error)}`,
-            "error",
-          );
-          done(null);
-        });
-
+      install().then(done).catch((error) => {
+        ctx.ui.notify(`Update failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+        done(null);
+      });
       return loader;
     });
 
     if (!result) return;
+    const { update, before, after } = result;
+    if (!update.ok) {
+      ctx.ui.notify(formatInstallFailure(update.failure, command.display), "error");
+      if (before && after) {
+        const changed = updates.filter((pkg) => {
+          const from = before.revisions.get(packageKey(pkg));
+          const to = after.revisions.get(packageKey(pkg));
+          return (from?.version && to?.version && from.version !== to.version)
+            || (from?.commit && to?.commit && from.commit !== to.commit);
+        });
+        // Let the user read the failure before a reload clears the screen.
+        if (changed.length && await ctx.ui.confirm("Reload updated extensions?", extensionNames(changed).join(", "))) {
+          await ctx.reload();
+        }
+      }
+      return;
+    }
 
     if (target === "extensions") {
       // Reloading after an update that installed nothing would only bring the
       // same prompt back.
-      if (result.unchanged) {
+      if (before?.complete && after?.complete && isDeepStrictEqual(before.revisions, after.revisions)) {
         ctx.ui.notify(
-          [`Extensions were not updated: ${offer.extensions.join(", ")}`, result.output]
+          [`Extensions were not updated: ${extensionNames(updates).join(", ")}`, update.output]
             .filter(Boolean)
             .join("\n\n"),
           "warning",
@@ -384,7 +402,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const latest = offer.piLatest ?? "latest";
+    const latest = piLatest ?? "latest";
     const restartTip = ctx.sessionManager.getSessionFile()
       ? "Tip: run `pi -c` to continue this session."
       : "Tip: run `pi --no-session` to continue without a saved session.";
@@ -433,30 +451,34 @@ export default function (pi: ExtensionAPI) {
       actions.set("Update extensions", "extensions");
     }
 
-    // ui.select doesn't expose the native selector's separate description.
-    const target = await ctx.ui.custom<UpdateTarget | undefined>((tui, theme, _kb, done) => {
+    const target = await ctx.ui.custom<UpdateTarget | undefined>((_tui, theme, _kb, done) => {
       const rows: [string, string][] = [];
       if (piLatest) rows.push(["Pi", `${VERSION} → ${piLatest}`]);
       extensions.forEach((name, i) => rows.push([i === 0 ? "Extensions" : "", name]));
 
-      // Stack long values instead of wrapping a version or leaving a blank indent.
-      const column = "Extensions".length + 3;
-      const stacked = rows.some(([, value]) => column + visibleWidth(value) > tui.terminal.columns - 2);
-      const description = rows.map(([label, value]) => {
-        const prefix = stacked ? label && `${label}\n` : label.padEnd(column);
-        return theme.fg("muted", prefix) + theme.fg("text", value);
-      }).join("\n");
-
-      return new ExtensionSelectorComponent(
+      const selector = new ExtensionSelectorComponent(
         "Updates",
         [...actions.keys()],
         (choice) => done(actions.get(choice)),
         () => done(undefined),
-        {
-          description,
-          onToggleToolsExpanded: () => ctx.ui.setToolsExpanded(!ctx.ui.getToolsExpanded()),
-        },
+        { onToggleToolsExpanded: () => ctx.ui.setToolsExpanded(!ctx.ui.getToolsExpanded()) },
       );
+      // Pi's description option is a fixed string. Insert a responsive Text
+      // before its choices instead, keeping the native selection across resizes.
+      const column = "Extensions".length + 3;
+      const details = new class extends Text {
+        render(width: number) {
+          const stacked = rows.some(([, value]) => column + visibleWidth(value) > width - 2);
+          this.setText(rows.map(([label, value]) => {
+            const prefix = stacked ? label && `${label}\n` : label.padEnd(column);
+            return theme.fg("muted", prefix) + theme.fg("text", value);
+          }).join("\n"));
+          return super.render(width);
+        }
+      }("", 1, 0);
+      const list = selector.children.findIndex((child) => child instanceof Container);
+      selector.children.splice(list, 0, details, new Spacer(1));
+      return selector;
     }, { blocked: { kind: "question", message: "Updates" } });
     if (target) await install(target);
   }
@@ -497,7 +519,7 @@ export default function (pi: ExtensionAPI) {
 
       const result = await ctx.ui.custom<{
         latest: string | undefined;
-        extensions: string[];
+        extensions: ExtensionUpdate[];
       } | null>((tui, theme, _kb, done) => {
         const loader = new BorderedLoader(tui, theme, "Checking for updates...");
         loader.onAbort = () => done(null);
@@ -522,8 +544,8 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      const offer = { piLatest, extensions };
-      await showUpdatePrompt(ctx, offer, (target) => doInstall(ctx, target, offer));
+      const offer = { piLatest, extensions: extensionNames(extensions) };
+      await showUpdatePrompt(ctx, offer, (target) => doInstall(ctx, target, piLatest, extensions));
     },
   });
 }

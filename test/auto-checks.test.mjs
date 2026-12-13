@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { ExtensionSelectorComponent, initTheme, parseArgs } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, getKeybindings, Spacer, Text, visibleWidth } from "@earendil-works/pi-tui";
 
 initTheme("dark");
 
@@ -25,7 +25,8 @@ function deferred() {
 }
 
 function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
-  choice, abortLoader = false, mode = "tui", installResult,
+  choice, abortLoader = false, mode = "tui", installResult, onSelector,
+  partialInstall = false, confirmReload = false, restartError,
   projectTrusted = true, idle = true, installedVersion, restartStatus,
   changedPackage = "npm", unreadableRevision, entryMissing = false, cwdError,
   argv = [], sessionFile = "/test/session.json", sessionHasMessages = false,
@@ -34,6 +35,7 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
   const extensions = deferred();
   const notices = [];
   const prompts = [];
+  const confirmations = [];
   const effects = [];
   const executions = [];
   const restarts = [];
@@ -44,10 +46,20 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
   const handlers = new Map();
   const commands = new Map();
   let installed = false;
-  const tui = { terminal: { columns: width }, stop() { effects.push("tui stop"); }, start() {}, requestRender() {} };
+  const tui = {
+    terminal: { columns: width },
+    stop() { effects.push("tui stop"); },
+    clear() { effects.push("tui clear"); },
+    start() { effects.push("tui start"); },
+    requestRender() { effects.push("render"); },
+  };
   const ui = {
     theme: { fg: (_color, text) => text },
     notify: (message, type) => notices.push({ message, type }),
+    confirm: async (title, message) => {
+      confirmations.push({ title, message });
+      return confirmReload;
+    },
     custom: (factory, options) => new Promise((done) => {
       const component = factory(tui, ui.theme, {}, done);
       if (component instanceof ExtensionSelectorComponent) {
@@ -56,6 +68,7 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
         assert.ok(lines.every((line) => visibleWidth(line) <= width));
         const plain = lines.map((line) => util.stripVTControlCharacters(line).trimEnd());
         prompts.push(plain);
+        if (onSelector) return onSelector(component);
         if (!choice) return component.handleInput(cancelKey);
         const first = plain.findIndex((line) => line.startsWith(" → "));
         const index = plain.findIndex((line) => line.slice(3) === choice);
@@ -82,7 +95,7 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
     },
   };
   const modules = {
-    "@earendil-works/pi-tui": { visibleWidth },
+    "@earendil-works/pi-tui": { Container, Spacer, Text, visibleWidth },
     "@earendil-works/pi-coding-agent": {
       ExtensionSelectorComponent,
       VERSION: "0.87.0",
@@ -145,6 +158,7 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
         effects.push("restart");
         assert.equal(options.env, undefined, "restart should inherit the user's environment");
         restarts.push({ program, args: Array.from(args), cwd: options.cwd });
+        if (restartError) return { error: restartError, status: null };
         if (restartStatus === undefined) throw new Error("Unexpected restart");
         return { status: restartStatus };
       },
@@ -184,19 +198,23 @@ function setup({ env = {}, hasUI = true, width = 80, cancelKey = "\x1b",
       executions.push({ program, args: Array.from(args), options: { ...options } });
       if (!installResult) throw new Error("Unexpected install");
       assert.deepEqual(sandbox.process.env, env);
-      if (installResult.code === 0 && !installResult.killed) installed = true;
+      installed = partialInstall || (installResult.code === 0 && !installResult.killed);
       return installResult;
     },
   });
 
   return {
     prompts, notices, effects, executions, restarts, loaders, loaderInstances, timers, settingsCreates,
-    handlers, commands,
+    handlers, commands, confirmations,
     env: sandbox.process.env,
     command: (args = "") => commands.get("update").handler(args, ctx),
     resolveVersion: (latest) => version.resolve({ ok: true, json: async () => ({ version: latest }) }),
     rejectVersion: () => version.reject(new Error("Network unavailable")),
-    resolveExtensions: (names) => extensions.resolve(names.map((displayName) => ({ displayName }))),
+    resolveExtensions: (names) => extensions.resolve(names.map((displayName) => ({
+      displayName,
+      scope: "user",
+      source: displayName === "example.com/other-extension" ? `git:${displayName}` : `npm:${displayName}`,
+    }))),
   };
 }
 
@@ -334,6 +352,29 @@ test("narrow selectors stack details, wrap long package names and keep the choic
   assert.deepEqual(lines.slice(9, 14), [" another", "", " → Update all", "   Pi only", "   Extensions only"]);
 });
 
+test("resizing an open chooser reflows the details and preserves the selected action", async () => {
+  const check = setup({
+    width: 74,
+    installResult: { code: 1, stdout: "", stderr: "test failure" },
+    onSelector(selector) {
+      const render = (width) => selector.render(width).map(line => util.stripVTControlCharacters(line).trimEnd());
+      selector.handleInput("\x1b[B");
+      const wide = render(74);
+      assert.equal(wide[6], "              catppuccin-pi-theme");
+      const narrow = render(32);
+      assert.deepEqual(narrow.slice(4, 9), [" Pi", " 0.87.0 → 99.0.0", " Extensions", " @aefree/pi-themes", " catppuccin-pi-theme"]);
+      assert.ok(narrow.includes(" → Pi only"));
+      assert.deepEqual(render(74), wide);
+      selector.handleInput("\r");
+    },
+  });
+  const command = check.command();
+  check.resolveVersion("99.0.0");
+  check.resolveExtensions(["@aefree/pi-themes", "catppuccin-pi-theme"]);
+  await command;
+  assert.equal(check.executions[0].args.at(-1), "--self");
+});
+
 for (const [choice, latest, extensions, flags] of [
   ["Update all", "99.0.0", ["example-extension"], ["--all"]],
   ["Pi only", "99.0.0", ["example-extension"], ["--self"]],
@@ -342,7 +383,7 @@ for (const [choice, latest, extensions, flags] of [
   ["Update extensions", "0.87.0", ["example-extension"], ["--extensions"]],
 ]) {
   test(`ordinary updates still invoke the native installer: ${choice} ${flags}`, async () => {
-    const check = setup({ choice, installResult: { code: 1, stdout: "", stderr: "fixture failure" } });
+    const check = setup({ choice, installResult: { code: 1, stdout: "progress", stderr: "fixture failure" } });
     const command = check.command();
     check.resolveVersion(latest);
     check.resolveExtensions(extensions);
@@ -353,8 +394,31 @@ for (const [choice, latest, extensions, flags] of [
     }]);
     assert.deepEqual(check.env, {});
     assert.equal(check.notices.at(-1).type, "error");
-    assert.match(check.notices.at(-1).message, /fixture failure/);
+    assert.match(check.notices.at(-1).message, /progress\nfixture failure$/);
+    assert.deepEqual(check.confirmations, []);
     assert.ok(!check.effects.some((effect) => ["reload", "restart", "shutdown"].includes(effect)));
+  });
+}
+
+for (const [changedPackage, expected, confirmReload, unreadableRevision] of [
+  ["npm", "example-extension", true, "git"],
+  ["git", "example.com/other-extension", false, "manifest"],
+  ["npm", "example-extension", false],
+]) {
+  test(`partial Update all: report only the changed ${changedPackage} package, reload: ${confirmReload}`, async () => {
+    const check = setup({
+      choice: "Update all", partialInstall: true, changedPackage, confirmReload, unreadableRevision,
+      installResult: { code: 1, stdout: "Updating Pi", stderr: "npm timed out" },
+    });
+    const command = check.command();
+    check.resolveVersion("99.0.0");
+    check.resolveExtensions(["example-extension", "example.com/other-extension"]);
+    await command;
+    assert.deepEqual(check.notices, [{ message: "`pi update --all` failed (exit 1): Updating Pi\nnpm timed out", type: "error" }]);
+    assert.deepEqual(check.confirmations, [{ title: "Reload updated extensions?", message: expected }]);
+    assert.equal(check.effects.includes("reload"), confirmReload);
+    assert.deepEqual(check.restarts, []);
+    assert.equal(check.effects.filter(effect => effect === "extension check").length, 1);
   });
 }
 
@@ -382,7 +446,7 @@ for (const [choice, extensions] of [["Update Pi", []], ["Update all", ["example-
     check.resolveVersion("99.0.0");
     check.resolveExtensions(extensions);
     await command;
-    assert.deepEqual(check.effects.slice(-2), ["restart", "shutdown"]);
+    assert.deepEqual(check.effects.slice(-4), ["tui stop", "restart", "tui clear", "shutdown"]);
     assert.ok(!check.effects.includes("reload"));
   });
 }
@@ -554,6 +618,12 @@ for (const argv of [
     await restartAfterPiUpdate({ argv, expectedRestart: false });
   });
 }
+
+test("a spawn error restores the old terminal and redraws instead of shutting down", async () => {
+  const check = await restartAfterPiUpdate({ restartError: new Error("ENOENT") });
+  assert.deepEqual(check.effects.slice(-4), ["tui stop", "restart", "tui start", "render"]);
+  assert.match(check.notices.at(-1).message, /Auto-restart failed/);
+});
 
 test("a failed ephemeral restart uses the manual tip without showing its arguments", async () => {
   const check = await restartAfterPiUpdate({

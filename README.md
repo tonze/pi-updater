@@ -10,8 +10,11 @@ install without leaving your session.
 
 *Simulated updates.*
 
-Pi handles startup checks, so pi-updater no longer shows its own startup notice.
-`/update` installs updates with Pi's native `pi update` command.
+Pi checks for updates at startup. pi-updater checks on demand and installs
+updates with Pi's native `pi update` command.
+
+If you're upgrading pi-updater, you'll still see Pi's startup notices, but
+not a second notice from the extension.
 
 ## Installation
 
@@ -19,7 +22,11 @@ Pi handles startup checks, so pi-updater no longer shows its own startup notice.
 pi install npm:pi-updater
 ```
 
-Requires Pi 1.0.0 or later. For older versions, pin `pi-updater@0.5.1`.
+Requires Pi 1.0.0 or later. For older versions of Pi, pin pi-updater to 0.5.1:
+
+```bash
+pi install npm:pi-updater@0.5.1
+```
 
 ## Usage
 
@@ -38,6 +45,9 @@ When both have updates, use the arrow keys to choose and Enter to install:
 If only one has updates, the prompt offers **Update Pi** or **Update extensions**.
 Press Esc or Ctrl+C to cancel the check or close the prompt. Once installation
 starts, you can't cancel it.
+
+If **Update all** fails after updating extensions, pi-updater shows which
+extensions changed on disk and asks whether to reload them.
 
 `PI_OFFLINE=1` disables the check. `PI_SKIP_VERSION_CHECK` doesn't affect
 manual checks.
